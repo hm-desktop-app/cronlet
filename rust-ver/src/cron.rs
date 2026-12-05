@@ -89,15 +89,24 @@ impl CronExpr {
         })
     }
 
-    /// 严格晚于 from 的下一次触发时间（UTC）。
+    /// 严格晚于 from 的下一次触发时间（UTC），按本机时区解释 cron 的墙钟字段。
     pub fn next_after(&self, from: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let start = from.with_timezone(&Local).naive_local();
+        self.next_after_in(from, &Local)
+    }
+
+    /// 同上，但由调用方指定时区：测试用它把结果钉在固定偏移上，不依赖机器时区。
+    pub fn next_after_in<Tz: TimeZone>(
+        &self,
+        from: DateTime<Utc>,
+        timezone: &Tz,
+    ) -> Option<DateTime<Utc>> {
+        let start = from.with_timezone(timezone).naive_local();
         let mut date = start.date();
 
         for _ in 0..MAX_SEARCH_DAYS {
             if self.months.contains(date.month())
                 && self.day_matches(date)
-                && let Some(found) = self.first_time_on(date, &start, from)
+                && let Some(found) = self.first_time_on(date, &start, from, timezone)
             {
                 return Some(found);
             }
@@ -123,11 +132,12 @@ impl CronExpr {
     }
 
     /// 枚举这一天里匹配的时间，返回第一个严格晚于 from 的时刻。
-    fn first_time_on(
+    fn first_time_on<Tz: TimeZone>(
         &self,
         date: NaiveDate,
         start: &chrono::NaiveDateTime,
         from: DateTime<Utc>,
+        timezone: &Tz,
     ) -> Option<DateTime<Utc>> {
         for hour in self.hours.ascending() {
             for minute in self.minutes.ascending() {
@@ -139,25 +149,21 @@ impl CronExpr {
                         continue;
                     }
 
-                    let candidate = match Local.from_local_datetime(&naive) {
-                        LocalResult::Single(dt) => Some(dt),
+                    let candidate = match timezone.from_local_datetime(&naive) {
+                        LocalResult::Single(dt) => Some(dt.with_timezone(&Utc)),
                         LocalResult::Ambiguous(earlier, later) => {
                             let first = earlier.with_timezone(&Utc);
-                            if first > from {
-                                Some(earlier)
-                            } else {
-                                Some(later)
-                            }
+                            let second = later.with_timezone(&Utc);
+                            Some(if first > from { first } else { second })
                         }
                         // 夏令时跳过的本地时间不存在
                         LocalResult::None => None,
                     };
 
-                    if let Some(dt) = candidate {
-                        let utc = dt.with_timezone(&Utc);
-                        if utc > from {
-                            return Some(utc);
-                        }
+                    if let Some(utc) = candidate
+                        && utc > from
+                    {
+                        return Some(utc);
                     }
                 }
             }
@@ -279,12 +285,17 @@ mod tests {
         Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
     }
 
+    /// 固定按 UTC+8 计算，避免测试结果随机器/CI 的时区变化。
+    fn fixed_offset() -> chrono::FixedOffset {
+        chrono::FixedOffset::east_opt(8 * 3600).unwrap()
+    }
+
     fn next_n(expr: &str, from: DateTime<Utc>, n: usize) -> Vec<DateTime<Utc>> {
         let parsed = CronExpr::parse(expr).unwrap();
         let mut out = Vec::new();
         let mut cursor = from;
         for _ in 0..n {
-            match parsed.next_after(cursor) {
+            match parsed.next_after_in(cursor, &fixed_offset()) {
                 Some(next) => {
                     out.push(next);
                     cursor = next;
@@ -295,7 +306,7 @@ mod tests {
         out
     }
 
-    // 本机时区为 UTC+8，下列期望值按此换算；换时区的机器上这些用例会失败。
+    // 期望值按 UTC+8 换算；测试固定用这个偏移，与机器时区无关。
     #[test]
     fn every_five_minutes() {
         let got = next_n("*/5 * * * *", utc(2026, 12, 5, 0, 0), 3);
@@ -313,6 +324,17 @@ mod tests {
     fn daily_at_eight_local() {
         let got = next_n("0 8 * * *", utc(2026, 12, 5, 0, 0), 2);
         assert_eq!(got, vec![utc(2026, 12, 6, 0, 0), utc(2026, 12, 7, 0, 0)]);
+    }
+
+    #[test]
+    fn honors_the_given_timezone() {
+        let expression = CronExpr::parse("0 8 * * *").unwrap();
+
+        // UTC 下 8 点就是 08:00Z；如果实现偷懒用本机时区，UTC+8 机器上这里会拿到 00:00Z
+        let next = expression
+            .next_after_in(utc(2026, 12, 5, 0, 0), &Utc)
+            .unwrap();
+        assert_eq!(next, utc(2026, 12, 5, 8, 0));
     }
 
     #[test]
@@ -365,7 +387,7 @@ mod tests {
         assert!(
             CronExpr::parse("0 0 31 2 *")
                 .unwrap()
-                .next_after(utc(2026, 12, 5, 0, 0))
+                .next_after_in(utc(2026, 12, 5, 0, 0), &fixed_offset())
                 .is_none()
         );
     }
