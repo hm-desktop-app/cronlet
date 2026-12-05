@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use cronlet::config::{self, RunnerConfig};
-use cronlet::log::{Log, Value};
+use cronlet::log::{self, Log, Value};
 use cronlet::scheduler::{Notification, Scheduler};
 use cronlet::tray::{Balloon, TrayState, UiMessage};
 use cronlet::{autostart, paths, single_instance, tray, validate};
@@ -58,13 +58,15 @@ fn user_interactive() -> bool {
 
 fn run(headless: bool) -> i32 {
     let base = paths::base_dir();
-    let log = Arc::new(Log::new(paths::logs_dir(&base)));
+    let logs = paths::logs_dir(&base);
 
     let instance_lock = match single_instance::InstanceLock::acquire(&base.join("cronlet.lock")) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
-            // 已有实例在跑：不算启动失败，退出码保持 0
-            log.event(
+            // 已有实例在跑：不算启动失败，退出码保持 0。活动日志归持锁实例独占，
+            // 拒绝启动的记录另写一个文件，不跟它争追加与轮转。
+            log::record_standalone(
+                &logs,
                 "instance-exit",
                 &[
                     ("reason", Value::Str("already-running")),
@@ -74,10 +76,12 @@ fn run(headless: bool) -> i32 {
             return 0;
         }
         Err(error) => {
-            log.event("lock-error", &[("message", Value::Str(&error))]);
+            log::record_standalone(&logs, "lock-error", &[("message", Value::Str(&error))]);
             return 1;
         }
     };
+
+    let log = Arc::new(Log::new(logs));
 
     let config_path = config::config_path(&base);
     let runner_config: RunnerConfig =

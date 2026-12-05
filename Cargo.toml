@@ -1,8 +1,9 @@
 [package]
 name = "cronlet"
-version = "2026.12.5-1"
+version = "2026.12.5-2"
 edition = "2024"
 description = "Windows 托盘定时任务"
+license = "GPL-3.0-only"
 repository = "https://github.com/hm-desktop-app/cronlet"
 # 只在本机与 CI 构建，不发到 crates.io
 publish = false

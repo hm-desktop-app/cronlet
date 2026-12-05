@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "cronlet"
-version = "2026.12.5-1"
+version = "2026.12.5-2"
 dependencies = [
  "chrono",
  "cron",

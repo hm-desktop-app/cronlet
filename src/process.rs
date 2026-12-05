@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::assembler::LineAssembler;
-use crate::log::{Log, MAX_LINE_BYTES};
+use crate::log::{Log, MAX_LINE_BYTES, Value};
 use crate::utf8::Utf8Decoder;
 
 pub fn spawn(command: &str, cwd: &Path) -> std::io::Result<Child> {
@@ -89,23 +89,21 @@ pub fn pump(child: &mut Child, log: Arc<Log>, task: &str) -> Pumps {
     let done = Arc::new(AtomicUsize::new(0));
     let mut workers = Vec::with_capacity(2);
 
-    if let Some(reader) = child.stdout.take() {
-        workers.push(spawn_pump(
+    if let Some(reader) = child.stdout.take()
+        && let Some(worker) = spawn_pump(
             reader,
             log.clone(),
             task.to_string(),
             "stdout",
             done.clone(),
-        ));
+        )
+    {
+        workers.push(worker);
     }
-    if let Some(reader) = child.stderr.take() {
-        workers.push(spawn_pump(
-            reader,
-            log,
-            task.to_string(),
-            "stderr",
-            done.clone(),
-        ));
+    if let Some(reader) = child.stderr.take()
+        && let Some(worker) = spawn_pump(reader, log, task.to_string(), "stderr", done.clone())
+    {
+        workers.push(worker);
     }
 
     Pumps { done, workers }
@@ -173,11 +171,13 @@ fn spawn_pump<R: Read + Send + 'static>(
     task: String,
     stream: &'static str,
     done: Arc<AtomicUsize>,
-) -> PumpWorker {
+) -> Option<PumpWorker> {
     let thread_id = Arc::new(AtomicU32::new(0));
     let slot = thread_id.clone();
+    let name = task.clone();
+    let failure_log = log.clone();
 
-    let handle = thread::spawn(move || {
+    let spawned = thread::Builder::new().spawn(move || {
         slot.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
 
         let mut assembler = LineAssembler::new(MAX_LINE_BYTES, 4096);
@@ -210,7 +210,22 @@ fn spawn_pump<R: Read + Send + 'static>(
         done.fetch_add(1, Ordering::SeqCst);
     });
 
-    PumpWorker { thread_id, handle }
+    // 读线程起不来说明线程资源已经紧张，但任务本身能跑：这一路输出放弃，
+    // 读端随闭包一起丢弃，进程不会因此卡住。
+    match spawned {
+        Ok(handle) => Some(PumpWorker { thread_id, handle }),
+        Err(error) => {
+            failure_log.event(
+                "pump-spawn-failed",
+                &[
+                    ("task", Value::Str(&name)),
+                    ("stream", Value::Str(stream)),
+                    ("message", Value::Str(&error.to_string())),
+                ],
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]

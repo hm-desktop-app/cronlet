@@ -115,3 +115,51 @@ fn run_now_reports_an_unknown_task() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// 跑一次必然超时的任务，返回 task-end 那一行。
+fn timeout_exit(tag: &str, command: &str) -> String {
+    let base = scratch(tag);
+    // 一年才触发一次，测试期间只会有 run_now 这一次运行
+    let mut slow = task("slow", command, "0 0 0 1 1 *");
+    slow.timeout = 1;
+
+    let config = RunnerConfig {
+        tasks: vec![slow],
+        ..RunnerConfig::default()
+    };
+    let log = Arc::new(Log::new(base.join("logs")));
+    let scheduler = Scheduler::new(config, log, base.clone());
+
+    let result = scheduler.run_now("slow");
+    assert!(result.started, "{}", result.message);
+
+    let runner = base.join("logs").join("runner.jsonl");
+    let found = wait_for(&runner, "\"event\":\"task-end\"");
+    scheduler.stop();
+
+    let text = std::fs::read_to_string(&runner).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(found, "没有等到 task-end");
+
+    text.lines()
+        .find(|line| line.contains("\"event\":\"task-end\""))
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn a_launcher_that_exits_early_still_reports_the_timeout() {
+    // 外层 cmd 立刻以 0 退出，ping 继续占着 stdout：超时不能沿用那个 0
+    let ended = timeout_exit("timeout-launcher", "start /b ping -n 5 127.0.0.1");
+
+    assert!(ended.contains("\"timeout\":true"), "{ended}");
+    assert!(ended.contains("\"exit\":-1"), "{ended}");
+}
+
+#[test]
+fn a_launcher_still_running_times_out_as_minus_one() {
+    let ended = timeout_exit("timeout-running", "ping -n 5 127.0.0.1");
+
+    assert!(ended.contains("\"timeout\":true"), "{ended}");
+    assert!(ended.contains("\"exit\":-1"), "{ended}");
+}

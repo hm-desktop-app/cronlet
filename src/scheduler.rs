@@ -142,6 +142,7 @@ enum Event {
 
 /// 一轮最多派发多少次。正常值等于本轮到期任务数，设上限是为了让任何
 /// "重新入队后仍然是过去时刻"的异常以一条日志收场，而不是把锁占死。
+/// 额度只在队首仍然到期时才判定，取满一整批不会被当成异常。
 const MAX_DISPATCH_ROUNDS: usize = 1024;
 
 type Plan = (Arc<TaskConfig>, u64, Option<&'static str>);
@@ -496,7 +497,41 @@ impl Scheduler {
         startup: Option<Sender<Result<(), String>>>,
     ) {
         let this = Arc::clone(self);
-        thread::spawn(move || this.run_task(task, run_id, startup));
+        // 线程创建失败必须当成一次启动失败收尾：派发阶段已经把这个任务标记成
+        // running 并加了计数，让 panic 穿出去会把它永久留在"正在运行"。
+        let retry_task = task.clone();
+        let retry_startup = startup.clone();
+        let spawned = thread::Builder::new().spawn(move || this.run_task(task, run_id, startup));
+
+        if let Err(error) = spawned {
+            self.start_failed(retry_task, run_id, retry_startup, &error);
+        }
+    }
+
+    /// 运行线程没建成时的收尾：回传启动结果、记一条错误，再走正常的运行结束流程。
+    /// 这条路径同样会处理 queue 策略留下的待补跑，因此计数与状态不会漏掉。
+    fn start_failed(
+        self: &Arc<Self>,
+        task: Arc<TaskConfig>,
+        run_id: u64,
+        startup: Option<Sender<Result<(), String>>>,
+        error: &std::io::Error,
+    ) {
+        let message = format!("创建运行线程失败: {error}");
+
+        if let Some(sender) = startup {
+            let _ = sender.send(Err(message.clone()));
+        }
+
+        self.log.event(
+            "task-error",
+            &[
+                ("task", Value::Str(&task.name)),
+                ("message", Value::Str(&message)),
+            ],
+        );
+
+        self.complete(&task, run_id, -1, false, 0);
     }
 
     fn run_task(
@@ -648,6 +683,10 @@ impl Scheduler {
                 && watch_from.elapsed() >= limit
             {
                 timed_out = true;
+
+                // 超时统一按 -1 判定：启动器可能早就以 0 退出，只是后代还占着输出
+                // 管道。沿用那个 0 会让通知按成功过滤掉，也会让下一轮去重拿错依据。
+                exit_code = -1;
 
                 // 先标记超时再清理：Job 覆盖已经脱离进程树的后代
                 handle.terminate();
@@ -863,19 +902,19 @@ fn dispatch(inner: &mut Inner, events: &mut Vec<Event>) -> Vec<Plan> {
     let mut rounds = 0;
 
     while !inner.stop && !inner.reloading {
-        if rounds >= MAX_DISPATCH_ROUNDS {
-            events.push(Event::Error(format!(
-                "一轮内派发超过 {MAX_DISPATCH_ROUNDS} 次，已中断本轮"
-            )));
-            break;
-        }
-        rounds += 1;
-
         let due = inner.queue.peek().map(|Reverse(s)| s.when);
         let Some(when) = due else { break };
         if when > Utc::now() {
             break;
         }
+
+        if rounds >= MAX_DISPATCH_ROUNDS {
+            events.push(Event::Error(format!(
+                "一轮内派发超过 {MAX_DISPATCH_ROUNDS} 次，剩余任务留到下一轮"
+            )));
+            break;
+        }
+        rounds += 1;
 
         let Reverse(scheduled) = inner.queue.pop().unwrap();
         let task = scheduled.task;
@@ -908,9 +947,13 @@ fn enqueue_locked(inner: &mut Inner, task: &Arc<TaskConfig>, events: &mut Vec<Ev
         return;
     };
 
-    let next_nominal = cron_expr::next_after(&schedule, nominal);
-    let limit = clamp_jitter(task.jitter, nominal, next_nominal);
-    let jitter = pick_jitter(limit);
+    // 抖动为 0 时用不到下一次名义触发，省掉一次 cron 解算——它在调度锁内
+    let jitter = if task.jitter > 0 {
+        let next_nominal = cron_expr::next_after(&schedule, nominal);
+        pick_jitter(clamp_jitter(task.jitter, nominal, next_nominal))
+    } else {
+        0
+    };
 
     inner.run_seq += 1;
     inner.queue.push(Reverse(Scheduled {
@@ -1158,5 +1201,88 @@ mod tests {
         let upcoming = scheduler.upcoming();
         assert_eq!(upcoming.len(), 2);
         assert!(upcoming[0].when <= upcoming[1].when);
+    }
+
+    #[test]
+    fn a_failed_thread_spawn_clears_the_run_state() {
+        let mut config = RunnerConfig::default();
+        config.tasks = vec![task("a")];
+
+        let log = Arc::new(Log::new(
+            std::env::temp_dir().join("cronlet-spawn-fail-test"),
+        ));
+        let scheduler = Scheduler::new(config, log, PathBuf::from("."));
+
+        let (task, run_id) = {
+            let mut inner = scheduler.lock();
+            let task = inner.tasks[0].clone();
+
+            match fire_locked(&mut inner, &task) {
+                Fire::Started { run_id, .. } => (task, run_id),
+                Fire::Overlap(_) => unreachable!("首次派发不该走重叠分支"),
+            }
+        };
+        assert_eq!(scheduler.lock().running, 1);
+
+        scheduler.start_failed(
+            task.clone(),
+            run_id,
+            None,
+            &std::io::Error::other("线程不够"),
+        );
+
+        // 状态必须回到可再次派发：否则这个任务会被永久跳过、重载也会一直超时
+        let inner = scheduler.lock();
+        assert_eq!(inner.running, 0);
+        assert!(!inner.states[&key_of(&task)].running);
+    }
+
+    /// 造 count 条"已经到期"的队列记录；重新入队的时间固定在每年元旦，必然是未来。
+    fn due_entries(inner: &mut Inner, count: usize) {
+        let when = Utc::now() - chrono::Duration::seconds(1);
+
+        for index in 0..count {
+            let mut config = task(&format!("t{index}"));
+            config.cron = "0 0 0 1 1 *".to_string();
+            let config = Arc::new(config);
+
+            inner.run_seq += 1;
+            inner.queue.push(Reverse(Scheduled {
+                when,
+                seq: inner.run_seq,
+                task: config,
+            }));
+        }
+    }
+
+    /// 派发一轮，返回（启动数，是否报了超限）。
+    fn dispatch_rounds(count: usize) -> (usize, bool) {
+        let log = Arc::new(Log::new(std::env::temp_dir().join("cronlet-dispatch-test")));
+        let scheduler = Scheduler::new(RunnerConfig::default(), log, PathBuf::from("."));
+        let mut inner = scheduler.lock();
+
+        due_entries(&mut inner, count);
+
+        let mut events = Vec::new();
+        let plans = dispatch(&mut inner, &mut events);
+        let overflow = events.iter().any(|event| matches!(event, Event::Error(_)));
+
+        (plans.len(), overflow)
+    }
+
+    #[test]
+    fn a_full_batch_of_due_tasks_is_not_an_overflow() {
+        assert_eq!(
+            dispatch_rounds(MAX_DISPATCH_ROUNDS),
+            (MAX_DISPATCH_ROUNDS, false)
+        );
+    }
+
+    #[test]
+    fn overflow_is_only_reported_while_a_due_task_remains() {
+        assert_eq!(
+            dispatch_rounds(MAX_DISPATCH_ROUNDS + 1),
+            (MAX_DISPATCH_ROUNDS, true)
+        );
     }
 }

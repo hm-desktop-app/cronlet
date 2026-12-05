@@ -249,6 +249,14 @@ pub fn set_autostart(path: &Path, enabled: bool) -> Result<(), String> {
     let text = read_config_text(path)?;
     let updated = set_autostart_text(&text, enabled);
 
+    // 写回是按行改原文：落盘前确认结果仍可解析、且这一项确实是目标值。
+    // 定位不到键时会追加一行，那样要么出现重复键、要么值没变，都能在这里拦下。
+    let parsed =
+        parse(&updated).map_err(|error| format!("改写开机启动设置后配置无法解析: {error}"))?;
+    if parsed.autostart != enabled {
+        return Err("未找到可改写的顶层 autostart 键，配置未改动".to_string());
+    }
+
     // 先写临时文件再替换：中途失败时原配置仍然完整
     let temp = path.with_extension("toml.tmp");
     fs::write(&temp, updated).map_err(|e| format!("写入配置失败: {e}"))?;
@@ -306,17 +314,24 @@ pub fn set_autostart_text(text: &str, enabled: bool) -> String {
 fn autostart_indent(line: &str) -> Option<&str> {
     let body = line.trim_end_matches(['\r', '\n']);
     let trimmed = body.trim_start_matches([' ', '\t']);
-    let after = trimmed.strip_prefix("autostart")?;
-
-    if !(after.starts_with('=') || after.starts_with([' ', '\t'])) {
-        return None;
-    }
-
-    if !after.trim_start_matches([' ', '\t']).starts_with('=') {
+    if !is_autostart_key(trimmed) {
         return None;
     }
 
     Some(&body[..body.len() - trimmed.len()])
+}
+
+/// 行首是不是完整的 autostart 键：裸键与带引号的键等价，`autostart_x` 这类不算。
+fn is_autostart_key(text: &str) -> bool {
+    for form in ["autostart", "\"autostart\"", "'autostart'"] {
+        if let Some(rest) = text.strip_prefix(form)
+            && rest.trim_start_matches([' ', '\t']).starts_with('=')
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 #[cfg(test)]
@@ -411,6 +426,50 @@ mod tests {
         let once = set_autostart_text("[[tasks]]\n", true);
         let twice = set_autostart_text(&once, true);
         assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn set_autostart_text_matches_quoted_keys() {
+        assert_eq!(
+            set_autostart_text("\"autostart\" = false\n[[tasks]]\n", true),
+            "autostart = true\n[[tasks]]\n"
+        );
+        assert_eq!(
+            set_autostart_text("'autostart'= true\n[[tasks]]\n", false),
+            "autostart = false\n[[tasks]]\n"
+        );
+    }
+
+    #[test]
+    fn set_autostart_text_ignores_longer_keys() {
+        let updated = set_autostart_text("autostart_extra = 1\n[[tasks]]\n", true);
+        assert_eq!(
+            updated,
+            "autostart_extra = 1\nautostart = true\n[[tasks]]\n"
+        );
+    }
+
+    #[test]
+    fn set_autostart_keeps_the_file_parseable_for_every_key_form() {
+        let dir = std::env::temp_dir().join(format!("cronlet-config-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        for key in ["autostart", "\"autostart\"", "'autostart'"] {
+            fs::write(
+                &path,
+                format!("{key} = false\n[[tasks]]\nname = \"a\"\ncommand = \"x\"\n"),
+            )
+            .unwrap();
+
+            set_autostart(&path, true).unwrap();
+
+            let config = parse(&read_config_text(&path).unwrap()).unwrap();
+            assert!(config.autostart, "{key} 写回后没有生效");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

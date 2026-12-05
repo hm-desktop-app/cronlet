@@ -4,12 +4,13 @@
 //! 周字段 1 = 周日 … 7 = 周六；日与周同时受限时取交集；夏令时缺口内的墙钟时刻跳过。
 //! 这里只负责中文化错误信息，并把墙钟字段按本机时区解释。
 
-use chrono::{DateTime, Duration, Local, TimeZone, Utc};
+use chrono::{DateTime, Duration, Local, LocalResult, Offset, TimeZone, Utc};
 use cron::Schedule;
 use std::str::FromStr;
 
-/// 回拨窗口最长按 3 小时算，逐秒推进的上限；正常路径一次就命中。
-const MAX_REPEAT_STEPS: i64 = 3 * 3600;
+/// 回拨窗口内最多重试几次。正常路径一次跳跃就落到窗口之外，这个上限只兜底
+/// "没能定位重复区间"时逐秒推进的退路。
+const MAX_RETRY_STEPS: usize = 3600;
 
 pub fn parse(expression: &str) -> Result<Schedule, String> {
     let trimmed = expression.trim();
@@ -55,11 +56,9 @@ pub fn next_after_in<Tz: TimeZone>(
     from: DateTime<Utc>,
     timezone: &Tz,
 ) -> Option<DateTime<Utc>> {
-    // cron crate 在夏令时回拨的"重复小时"里会返回靠前的那个实例，它可能早于 from。
-    // 逐秒推进搜索起点，直到拿到严格晚于 from 的时刻；这段只在回拨窗口内生效。
     let mut floor = from;
 
-    for _ in 0..MAX_REPEAT_STEPS {
+    for _ in 0..MAX_RETRY_STEPS {
         let candidate = schedule.after(&floor.with_timezone(timezone)).next()?;
         let candidate = candidate.with_timezone(&Utc);
 
@@ -67,10 +66,59 @@ pub fn next_after_in<Tz: TimeZone>(
             return Some(candidate);
         }
 
-        floor += Duration::seconds(1);
+        // cron crate 在夏令时回拨的"重复小时"里返回靠前的那个实例，它必然早于 from。
+        // 这类墙钟时刻只认靠前的实例、第二次经过不再触发，所以下一次合法触发只能落
+        // 在重复窗口结束之后：整段跳过去，而不是逐秒再问一遍（每天只跑一次的任务
+        // 在回拨窗口里要问上千次，而且都发生在调度锁内）。
+        floor = match repeated_hour_end(floor, timezone) {
+            Some(end) => end - Duration::seconds(1),
+            None => floor + Duration::seconds(1),
+        };
     }
 
     None
+}
+
+/// 回拨造成的重复窗口的结束时刻（UTC）：这一刻起的墙钟时刻不再有歧义。
+///
+/// 同一个墙钟时刻的两个 UTC 实例相差正好是偏移变化量，切换时刻落在两者之间：
+/// 二分定位后，窗口结束 = 切换时刻 + 偏移变化量。
+fn repeated_hour_end<Tz: TimeZone>(instant: DateTime<Utc>, timezone: &Tz) -> Option<DateTime<Utc>> {
+    let local = instant.with_timezone(timezone).naive_local();
+    let LocalResult::Ambiguous(first, second) = timezone.offset_from_local_datetime(&local) else {
+        return None;
+    };
+
+    let one = first
+        .fix()
+        .from_local_datetime(&local)
+        .single()?
+        .with_timezone(&Utc);
+    let other = second
+        .fix()
+        .from_local_datetime(&local)
+        .single()?
+        .with_timezone(&Utc);
+    let (start, end) = if one <= other {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    let shift = end - start;
+
+    let before = timezone.offset_from_utc_datetime(&start.naive_utc()).fix();
+    let (mut low, mut high) = (start, end);
+
+    while high - low > Duration::seconds(1) {
+        let middle = low + (high - low) / 2;
+        if timezone.offset_from_utc_datetime(&middle.naive_utc()).fix() == before {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+
+    Some(high + shift)
 }
 
 #[cfg(test)]
@@ -261,6 +309,30 @@ mod tests {
         assert_eq!(
             next_after_in(&schedule, utc(2026, 3, 8, 9, 30), &Pacific),
             Some(utc(2026, 3, 9, 9, 30))
+        );
+    }
+
+    #[test]
+    fn repeated_hour_window_ends_one_shift_after_the_transition() {
+        // 09:00Z 是第二次经过 01:00 的开始，重复窗口到 10:00Z 才结束
+        assert_eq!(
+            repeated_hour_end(utc(2026, 11, 1, 9, 0), &Pacific),
+            Some(utc(2026, 11, 1, 10, 0))
+        );
+
+        // 窗口之外没有歧义
+        assert_eq!(repeated_hour_end(utc(2026, 11, 1, 12, 0), &Pacific), None);
+    }
+
+    #[test]
+    fn last_wall_clock_minute_of_the_repeated_hour_fires_once() {
+        let schedule = parse("0 59 1 * * *").unwrap();
+        let from = utc(2026, 11, 1, 9, 0);
+
+        // 靠前的那次 01:59 已经过去，第二次经过不再触发，下一次是第二天
+        assert_eq!(
+            next_after_in(&schedule, from, &Pacific),
+            Some(utc(2026, 11, 2, 9, 59))
         );
     }
 }

@@ -12,6 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// 单条输出保留的最大 UTF-8 字节数（不含截断标记）。
 pub const MAX_LINE_BYTES: usize = 8 * 1024;
@@ -20,6 +21,11 @@ pub const TRUNCATED_SUFFIX: &str = "…[truncated]";
 
 const HIGH_WATERMARK: u64 = 4 * 1024 * 1024;
 const LOW_WATERMARK: u64 = HIGH_WATERMARK / 2;
+
+const ERROR_FILE: &str = "log-error.txt";
+
+/// 同一句错误在窗口内只写一次：日志写不进去时，任务的每条输出都会重试一次写入。
+const ERROR_REPEAT_WINDOW: Duration = Duration::from_secs(60);
 
 /// 一条事件的字段值。只支持本程序用到的类型，避免引入序列化框架。
 pub enum Value<'a> {
@@ -61,6 +67,7 @@ impl From<u64> for Value<'_> {
 pub struct Log {
     dir: PathBuf,
     gate: Mutex<()>,
+    last_error: Mutex<Option<(String, Instant)>>,
 }
 
 impl Log {
@@ -68,12 +75,13 @@ impl Log {
         Log {
             dir: dir.into(),
             gate: Mutex::new(()),
+            last_error: Mutex::new(None),
         }
     }
 
     pub fn event(&self, name: &str, fields: &[(&str, Value<'_>)]) {
         let line = build_line(name, fields);
-        if let Err(error) = self.append("runner.jsonl", &line) {
+        if let Err(error) = self.append_record("runner.jsonl", &line) {
             self.write_error(&error.to_string());
         }
     }
@@ -90,12 +98,13 @@ impl Log {
             ],
         );
 
-        if let Err(error) = self.append(&task_file_name(task), &line) {
+        if let Err(error) = self.append_record(&task_file_name(task), &line) {
             self.write_error(&error.to_string());
         }
     }
 
-    fn append(&self, file: &str, line: &str) -> std::io::Result<()> {
+    /// 正文与换行拼成一次写入：分两次写时，另一个写者可能把两行正文挤进同一行。
+    fn append_record(&self, file: &str, line: &str) -> std::io::Result<()> {
         let _guard = self
             .gate
             .lock()
@@ -105,23 +114,53 @@ impl Log {
         let path = self.dir.join(file);
         rotate_if_needed(&path);
 
+        let mut record = Vec::with_capacity(line.len() + 1);
+        record.extend_from_slice(line.as_bytes());
+        record.push(b'\n');
+
         let mut output = OpenOptions::new().create(true).append(true).open(&path)?;
-        output.write_all(line.as_bytes())?;
-        output.write_all(b"\n")
+        output.write_all(&record)
     }
 
+    /// 错误日志同受水位与重复抑制两条约束：故障处理路径不能自己把磁盘写满。
     fn write_error(&self, message: &str) {
-        let _ = fs::create_dir_all(&self.dir);
+        let mut last = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if let Some((previous, at)) = last.as_ref()
+            && previous == message
+            && at.elapsed() < ERROR_REPEAT_WINDOW
+        {
+            return;
+        }
+
         let line = format!(
-            "{} {message}\n",
+            "{} {message}",
             Local::now().to_rfc3339_opts(SecondsFormat::Secs, false)
         );
-        let _ = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.dir.join("log-error.txt"))
-            .and_then(|mut file| file.write_all(line.as_bytes()));
+        let _ = self.append_record(ERROR_FILE, &line);
+        *last = Some((message.to_string(), Instant::now()));
     }
+}
+
+/// 不持有单实例锁的实例写自己的启动记录。
+///
+/// 活动日志（含轮转）归持锁实例独占：两个进程同时追加会拆行，同时轮转还会争用
+/// 同一个临时文件，所以这条路径换成一个独立文件，也不参与水位。
+pub fn record_standalone(dir: &Path, name: &str, fields: &[(&str, Value<'_>)]) {
+    let line = build_line(name, fields);
+    let mut record = Vec::with_capacity(line.len() + 1);
+    record.extend_from_slice(line.as_bytes());
+    record.push(b'\n');
+
+    let _ = fs::create_dir_all(dir);
+    let _ = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("instance.jsonl"))
+        .and_then(|mut file| file.write_all(&record));
 }
 
 /// 单条输出超过上限时截断。上限按 UTF-8 字节计，截断点落在完整字符边界上。
@@ -398,6 +437,43 @@ mod tests {
                 .all(|line| line.starts_with('{') && line.ends_with('}'))
         );
         assert!(text.contains("\"event\":\"start\""));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn standalone_records_do_not_touch_the_active_log() {
+        let dir = std::env::temp_dir().join(format!("cronlet-standalone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        for _ in 0..2 {
+            record_standalone(
+                &dir,
+                "instance-exit",
+                &[("reason", Value::Str("already-running"))],
+            );
+        }
+
+        let text = fs::read_to_string(dir.join("instance.jsonl")).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert!(!dir.join("runner.jsonl").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identical_errors_are_recorded_once() {
+        let dir = std::env::temp_dir().join(format!("cronlet-errors-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 用同名目录占住 runner.jsonl：追加一定失败，走错误日志这条路径
+        fs::create_dir_all(dir.join("runner.jsonl")).unwrap();
+
+        let log = Log::new(&dir);
+        log.event("start", &[]);
+        log.event("start", &[]);
+
+        let text = fs::read_to_string(dir.join(ERROR_FILE)).unwrap_or_default();
+        assert_eq!(text.lines().count(), 1, "{text}");
 
         let _ = fs::remove_dir_all(&dir);
     }

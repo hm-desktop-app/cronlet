@@ -5,8 +5,8 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 use chrono::{DateTime, Local, Utc};
@@ -66,7 +66,35 @@ pub struct TrayState {
     pub messages: Arc<Mutex<VecDeque<UiMessage>>>,
     pub hwnd: HWND,
     pub icon: IconHandle,
-    actions: Vec<Action>,
+    projection: Arc<Projection>,
+}
+
+/// 配置文件与它的投影（菜单勾选、Run 键）的提交点。
+///
+/// 重载读到的只是配置文件的快照，它还要等运行中的任务结束（最多 30 秒）。这段时间里
+/// 托盘可能改过开机启动：提交时若拿旧快照投影，就会把新值盖回菜单和注册表。
+/// 两边都在这里串行提交，重载提交时重新读磁盘上的值。
+#[derive(Default)]
+struct Projection {
+    gate: Mutex<()>,
+    reloading: AtomicBool,
+}
+
+impl Projection {
+    fn gate(&self) -> MutexGuard<'_, ()> {
+        self.gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// 重载线程收尾时复位标记：线程 panic 也不能让"只许一个重载"永久锁死。
+struct ReloadFlag(Arc<Projection>);
+
+impl Drop for ReloadFlag {
+    fn drop(&mut self) {
+        self.0.reloading.store(false, Ordering::SeqCst);
+    }
 }
 
 impl TrayState {
@@ -97,7 +125,7 @@ impl TrayState {
             messages,
             hwnd: std::ptr::null_mut(),
             icon: icon_handle,
-            actions: Vec::new(),
+            projection: Arc::new(Projection::default()),
         }
     }
 }
@@ -226,10 +254,12 @@ unsafe fn state_mut(hwnd: HWND) -> Option<&'static mut TrayState> {
 }
 
 unsafe fn show_menu(hwnd: HWND) {
-    let Some(state) = state_mut(hwnd) else { return };
-
-    let (menu, actions) = build_menu(state);
-    state.actions = actions;
+    // 只借用窗口状态取出菜单内容：TrackPopupMenu 会跑模态消息循环，期间重载完成时
+    // WM_UI_MESSAGE 会再次借用同一份状态，引用不能跨过这条边界。
+    let (menu, actions) = match state_mut(hwnd) {
+        Some(state) => build_menu(state),
+        None => return,
+    };
 
     let mut point: POINT = std::mem::zeroed();
     GetCursorPos(&mut point);
@@ -252,8 +282,8 @@ unsafe fn show_menu(hwnd: HWND) {
 
     if command != 0 {
         let index = command as usize - MENU_ID_BASE;
-        if let Some(action) = state.actions.get(index).cloned() {
-            execute(hwnd, state, action);
+        if let Some(action) = actions.get(index).cloned() {
+            execute(hwnd, action);
         }
     }
 }
@@ -310,152 +340,219 @@ unsafe fn append_menu(menu: HMENU, text: &str, id: usize, checked: bool) {
     AppendMenuW(menu, flags, id, wide_text.as_ptr());
 }
 
-unsafe fn execute(hwnd: HWND, state: &mut TrayState, action: Action) {
+unsafe fn execute(hwnd: HWND, action: Action) {
     match action {
-        Action::RunNow(task) => {
-            let result = state.scheduler.run_now(&task);
-            let kind = if result.started {
-                NIIF_INFO
-            } else {
-                NIIF_WARNING
+        Action::RunNow(name) => {
+            // 启动确认最多等 1 秒，期间不持有窗口状态引用
+            let scheduler = match state_mut(hwnd) {
+                Some(state) => state.scheduler.clone(),
+                None => return,
             };
-            balloon(state, "Cronlet", &result.message, kind);
+            let result = scheduler.run_now(&name);
+
+            if let Some(state) = state_mut(hwnd) {
+                let kind = if result.started {
+                    NIIF_INFO
+                } else {
+                    NIIF_WARNING
+                };
+                balloon(state, "Cronlet", &result.message, kind);
+            }
         }
         Action::ToggleAutostart => {
-            let enabled = !state.autostart;
+            let (enabled, projection, config_path) = match state_mut(hwnd) {
+                Some(state) => (
+                    !state.autostart,
+                    state.projection.clone(),
+                    state.config_path.clone(),
+                ),
+                None => return,
+            };
 
-            match config::set_autostart(&state.config_path, enabled) {
-                Ok(()) => {
-                    state.autostart = enabled;
+            // 与重载提交串行：否则重载等待结束后会用旧快照把这次写入盖回去
+            let _gate = projection.gate();
 
-                    match autostart::sync(enabled) {
-                        Ok(()) => {
-                            state
-                                .log
-                                .event("autostart", &[("enabled", Value::Bool(enabled))]);
-                            let text = if enabled {
-                                "开机启动已开启"
-                            } else {
-                                "开机启动已关闭"
-                            };
-                            balloon(state, "Cronlet", text, NIIF_INFO);
-                        }
-                        Err(error) => {
-                            state
-                                .log
-                                .event("autostart-sync-failed", &[("message", Value::Str(&error))]);
-                            balloon(
-                                state,
-                                "Cronlet",
-                                &format!("同步开机启动失败：{error}"),
-                                NIIF_ERROR,
-                            );
-                        }
+            match config::set_autostart(&config_path, enabled) {
+                Ok(()) => match autostart::sync(enabled) {
+                    Ok(()) => {
+                        let Some(state) = state_mut(hwnd) else { return };
+                        state.autostart = enabled;
+                        state
+                            .log
+                            .event("autostart", &[("enabled", Value::Bool(enabled))]);
+                        let text = if enabled {
+                            "开机启动已开启"
+                        } else {
+                            "开机启动已关闭"
+                        };
+                        balloon(state, "Cronlet", text, NIIF_INFO);
                     }
-                }
+                    Err(error) => {
+                        let Some(state) = state_mut(hwnd) else { return };
+                        state.autostart = enabled;
+                        state
+                            .log
+                            .event("autostart-sync-failed", &[("message", Value::Str(&error))]);
+                        balloon(
+                            state,
+                            "Cronlet",
+                            &format!("同步开机启动失败：{error}"),
+                            NIIF_ERROR,
+                        );
+                    }
+                },
                 Err(error) => {
-                    balloon(
-                        state,
-                        "Cronlet",
-                        &format!("保存开机启动设置失败：{error}"),
-                        NIIF_ERROR,
-                    );
+                    if let Some(state) = state_mut(hwnd) {
+                        balloon(
+                            state,
+                            "Cronlet",
+                            &format!("保存开机启动设置失败：{error}"),
+                            NIIF_ERROR,
+                        );
+                    }
                 }
             }
         }
         Action::OpenConfig => {
-            if let Err(error) = config::ensure_exists(&state.config_path) {
-                balloon(
-                    state,
-                    "Cronlet",
-                    &format!("打开配置失败：{error}"),
-                    NIIF_ERROR,
-                );
+            let Some(path) = state_mut(hwnd).map(|state| state.config_path.clone()) else {
+                return;
+            };
+
+            if let Err(error) = config::ensure_exists(&path) {
+                if let Some(state) = state_mut(hwnd) {
+                    balloon(
+                        state,
+                        "Cronlet",
+                        &format!("打开配置失败：{error}"),
+                        NIIF_ERROR,
+                    );
+                }
                 return;
             }
-            open_path(&state.config_path);
+            open_path(&path);
         }
         Action::OpenScripts => {
-            let path = &state.scripts_dir;
-            let _ = std::fs::create_dir_all(path);
-            open_path(path);
+            if let Some(path) = state_mut(hwnd).map(|state| state.scripts_dir.clone()) {
+                let _ = std::fs::create_dir_all(&path);
+                open_path(&path);
+            }
         }
         Action::OpenLogs => {
-            let path = &state.logs_dir;
-            let _ = std::fs::create_dir_all(path);
-            open_path(path);
+            if let Some(path) = state_mut(hwnd).map(|state| state.logs_dir.clone()) {
+                let _ = std::fs::create_dir_all(&path);
+                open_path(&path);
+            }
         }
-        Action::Reload => {
-            reload_async(hwnd, state);
-        }
+        Action::Reload => reload_async(hwnd),
         Action::Exit => {
-            state.scheduler.stop();
+            if let Some(state) = state_mut(hwnd) {
+                state.scheduler.stop();
+            }
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
     }
 }
 
-fn reload_async(hwnd: HWND, state: &TrayState) {
-    let scheduler = state.scheduler.clone();
-    let log = state.log.clone();
-    let messages = state.messages.clone();
-    let config_path = state.config_path.clone();
-    let hwnd = hwnd as isize;
+fn reload_async(hwnd: HWND) {
+    let (projection, scheduler, log, messages, config_path) = match unsafe { state_mut(hwnd) } {
+        Some(state) => (
+            state.projection.clone(),
+            state.scheduler.clone(),
+            state.log.clone(),
+            state.messages.clone(),
+            state.config_path.clone(),
+        ),
+        None => return,
+    };
 
-    thread::spawn(move || {
+    // 同一时刻只跑一个重载：两个重载各拿一份快照，后提交的那份未必更新
+    if projection.reloading.swap(true, Ordering::SeqCst) {
+        if let Some(state) = unsafe { state_mut(hwnd) } {
+            unsafe { balloon(state, "Cronlet", "配置正在重载，未执行", NIIF_WARNING) };
+        }
+        return;
+    }
+
+    let target = hwnd as isize;
+    let worker = projection.clone();
+
+    let spawned = thread::Builder::new().spawn(move || {
+        let _flag = ReloadFlag(worker.clone());
+
         let outcome = config::load_or_create(&config_path)
             .and_then(|new_config| validate::validate(&new_config).map(|_| new_config))
             .and_then(|new_config| {
-                let autostart = new_config.autostart;
                 let enabled = new_config.tasks.iter().filter(|task| task.enabled).count();
-                scheduler.reload(new_config).map(|_| (autostart, enabled))
+                scheduler.reload(new_config).map(|_| enabled)
             });
 
-        let queue = {
+        // 提交阶段：重载期间托盘可能改过开机启动，以磁盘上的值为准，快照里的值已经过时
+        let commit = match outcome {
+            Ok(enabled) => {
+                let _gate = worker.gate();
+                log.event("config-reload", &[("tasks", Value::from(enabled as i64))]);
+
+                match config::load_or_create(&config_path).map(|current| current.autostart) {
+                    Ok(autostart) => {
+                        // 配置是 Run 键的唯一事实来源，重载同样要把它修正回来
+                        if let Err(error) = autostart::sync(autostart) {
+                            log.event("autostart-sync-failed", &[("message", Value::Str(&error))]);
+                            vec![
+                                UiMessage::Autostart(autostart),
+                                UiMessage::Balloon(Balloon {
+                                    title: "Cronlet".to_string(),
+                                    message: format!("同步开机启动失败：{error}"),
+                                    kind: NIIF_ERROR,
+                                }),
+                            ]
+                        } else {
+                            vec![UiMessage::Autostart(autostart)]
+                        }
+                    }
+                    Err(error) => {
+                        // 配置文件在重载期间被改坏了：不拿旧值去覆盖现有投影
+                        log.event("autostart-sync-skipped", &[("message", Value::Str(&error))]);
+                        Vec::new()
+                    }
+                }
+            }
+            Err(error) => {
+                log.event("config-error", &[("message", Value::Str(&error))]);
+                vec![UiMessage::Balloon(Balloon {
+                    title: "Cronlet".to_string(),
+                    message: format!("配置错误: {error}"),
+                    kind: NIIF_ERROR,
+                })]
+            }
+        };
+
+        let queued = {
             let mut queue = messages
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-            match outcome {
-                Ok((autostart, enabled)) => {
-                    log.event("config-reload", &[("tasks", Value::from(enabled as i64))]);
-                    queue.push_back(UiMessage::Autostart(autostart));
-
-                    // 配置是 Run 键的唯一事实来源，重载同样要把它修正回来
-                    if let Err(error) = autostart::sync(autostart) {
-                        log.event("autostart-sync-failed", &[("message", Value::Str(&error))]);
-                        queue.push_back(UiMessage::Balloon(Balloon {
-                            title: "Cronlet".to_string(),
-                            message: format!("同步开机启动失败：{error}"),
-                            kind: NIIF_ERROR,
-                        }));
-                    }
-                }
-                Err(error) => {
-                    log.event("config-error", &[("message", Value::Str(&error))]);
-                    queue.push_back(UiMessage::Balloon(Balloon {
-                        title: "Cronlet".to_string(),
-                        message: format!("配置错误: {error}"),
-                        kind: NIIF_ERROR,
-                    }));
-                }
-            }
-
+            queue.extend(commit);
             queue.len()
         };
 
-        if queue > 0 {
+        if queued > 0 {
             unsafe {
-                PostMessageW(hwnd as HWND, WM_UI_MESSAGE, 0, 0);
+                PostMessageW(target as HWND, WM_UI_MESSAGE, 0, 0);
             }
         }
     });
+
+    // 线程都建不起来时放开标记，否则"正在重载"会一直挂在那里
+    if spawned.is_err() {
+        projection.reloading.store(false, Ordering::SeqCst);
+        if let Some(state) = unsafe { state_mut(hwnd) } {
+            unsafe { balloon(state, "Cronlet", "创建重载线程失败", NIIF_ERROR) };
+        }
+    }
 }
 
 unsafe fn drain_messages(hwnd: HWND) {
-    let Some(state) = state_mut(hwnd) else { return };
-
     let items: Vec<UiMessage> = {
+        let Some(state) = state_mut(hwnd) else { return };
         let mut queue = state
             .messages
             .lock()
@@ -465,15 +562,19 @@ unsafe fn drain_messages(hwnd: HWND) {
 
     for item in items {
         match item {
-            UiMessage::Autostart(value) => state.autostart = value,
-            UiMessage::Balloon(balloon) => show_balloon(state, &balloon),
+            UiMessage::Autostart(value) => {
+                if let Some(state) = state_mut(hwnd) {
+                    state.autostart = value;
+                }
+            }
+            UiMessage::Balloon(balloon) => show_balloon(hwnd, &balloon),
         }
     }
 }
 
 unsafe fn balloon(state: &TrayState, title: &str, message: &str, kind: u32) {
     show_balloon(
-        state,
+        state.hwnd,
         &Balloon {
             title: title.to_string(),
             message: message.to_string(),
@@ -482,10 +583,10 @@ unsafe fn balloon(state: &TrayState, title: &str, message: &str, kind: u32) {
     );
 }
 
-unsafe fn show_balloon(state: &TrayState, balloon: &Balloon) {
+unsafe fn show_balloon(hwnd: HWND, balloon: &Balloon) {
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = state.hwnd;
+    nid.hWnd = hwnd;
     nid.uID = TRAY_ICON_ID;
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = balloon.kind;
