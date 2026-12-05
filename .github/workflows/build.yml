@@ -72,11 +72,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
+          # Release 资产名固定为 cronlet-windows-amd64.exe，与 README 一致
+          cp dist/cronlet.exe dist/cronlet-windows-amd64.exe
+
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/cronlet.exe#Cronlet.exe --clobber
+            gh release upload "$TAG" dist/cronlet-windows-amd64.exe --clobber
             exit 0
           fi
 
-          gh release create "$TAG" dist/cronlet.exe#Cronlet.exe \
+          gh release create "$TAG" dist/cronlet-windows-amd64.exe \
             --title "Cronlet $TAG" \
             --generate-notes

@@ -3,6 +3,10 @@ name = "cronlet"
 version = "2026.12.5-1"
 edition = "2024"
 description = "Windows 托盘定时任务"
+repository = "https://github.com/hm-desktop-app/cronlet"
+# 只在本机与 CI 构建，不发到 crates.io
+publish = false
+exclude = ["code-reviews/**", "AGENTS.md", ".github/**"]
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

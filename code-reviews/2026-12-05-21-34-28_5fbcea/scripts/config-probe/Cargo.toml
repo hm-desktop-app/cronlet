@@ -1,0 +1,8 @@
+[package]
+name = "config-probe"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+cronlet = { path = "__CRONLET_PATH__" }

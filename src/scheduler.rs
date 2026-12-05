@@ -137,7 +137,12 @@ enum Event {
     Rerun(String),
     EnqueueError(String, String),
     ScheduleNone(String, String),
+    Error(String),
 }
+
+/// 一轮最多派发多少次。正常值等于本轮到期任务数，设上限是为了让任何
+/// "重新入队后仍然是过去时刻"的异常以一条日志收场，而不是把锁占死。
+const MAX_DISPATCH_ROUNDS: usize = 1024;
 
 type Plan = (Arc<TaskConfig>, u64, Option<&'static str>);
 
@@ -394,6 +399,9 @@ impl Scheduler {
                     "schedule-none",
                     &[("task", Value::Str(&task)), ("cron", Value::Str(&cron))],
                 ),
+                Event::Error(message) => self
+                    .log
+                    .event("scheduler-error", &[("message", Value::Str(&message))]),
             }
         }
     }
@@ -852,8 +860,17 @@ fn fire_locked(inner: &mut Inner, task: &Arc<TaskConfig>) -> Fire {
 /// 所有到期任务一次性派发；启动线程在锁外创建，日志事件也带出去写。
 fn dispatch(inner: &mut Inner, events: &mut Vec<Event>) -> Vec<Plan> {
     let mut plans: Vec<Plan> = Vec::new();
+    let mut rounds = 0;
 
     while !inner.stop && !inner.reloading {
+        if rounds >= MAX_DISPATCH_ROUNDS {
+            events.push(Event::Error(format!(
+                "一轮内派发超过 {MAX_DISPATCH_ROUNDS} 次，已中断本轮"
+            )));
+            break;
+        }
+        rounds += 1;
+
         let due = inner.queue.peek().map(|Reverse(s)| s.when);
         let Some(when) = due else { break };
         if when > Utc::now() {

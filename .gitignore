@@ -1,5 +1,6 @@
 artifacts/
 logs/
 app.toml
-.prototype/
+/.prototype
+/.dsh-notes
 /target
