@@ -8,7 +8,7 @@
 pub mod assembler;
 pub mod autostart;
 pub mod config;
-pub mod cron;
+pub mod cron_expr;
 pub mod icon;
 pub mod job;
 pub mod log;

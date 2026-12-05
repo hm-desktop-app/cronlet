@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Utc};
 
 use crate::config::{RunnerConfig, TaskConfig};
-use crate::cron::CronExpr;
+use crate::cron_expr;
 use crate::job::ChildJob;
 use crate::log::{Log, Value};
 use crate::process::{self, ProcessHandle};
@@ -877,8 +877,8 @@ fn dispatch(inner: &mut Inner, events: &mut Vec<Event>) -> Vec<Plan> {
 }
 
 fn enqueue_locked(inner: &mut Inner, task: &Arc<TaskConfig>, events: &mut Vec<Event>) {
-    let expression = match CronExpr::parse(&task.cron) {
-        Ok(expression) => expression,
+    let schedule = match cron_expr::parse(&task.cron) {
+        Ok(schedule) => schedule,
         Err(error) => {
             events.push(Event::EnqueueError(task.name.clone(), error));
             return;
@@ -886,12 +886,12 @@ fn enqueue_locked(inner: &mut Inner, task: &Arc<TaskConfig>, events: &mut Vec<Ev
     };
 
     let now = Utc::now();
-    let Some(nominal) = expression.next_after(now) else {
+    let Some(nominal) = cron_expr::next_after(&schedule, now) else {
         events.push(Event::ScheduleNone(task.name.clone(), task.cron.clone()));
         return;
     };
 
-    let next_nominal = expression.next_after(nominal);
+    let next_nominal = cron_expr::next_after(&schedule, nominal);
     let limit = clamp_jitter(task.jitter, nominal, next_nominal);
     let jitter = pick_jitter(limit);
 
@@ -1024,7 +1024,7 @@ mod tests {
             name: name.to_string(),
             enabled: true,
             command: "echo hi".to_string(),
-            cron: "*/5 * * * *".to_string(),
+            cron: "0 */5 * * * *".to_string(),
             jitter: 0,
             timeout: 0,
             overlap: "skip".to_string(),

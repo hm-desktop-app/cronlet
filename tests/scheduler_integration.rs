@@ -1,4 +1,4 @@
-//! 端到端跑一次真实任务：启动 cmd、输出落盘、日志收尾。
+//! 端到端：调度线程按 cron 派发真实命令，输出落到 JSONL。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -8,13 +8,12 @@ use cronlet::config::{RunnerConfig, TaskConfig};
 use cronlet::log::Log;
 use cronlet::scheduler::Scheduler;
 
-fn task(name: &str, command: &str) -> TaskConfig {
+fn task(name: &str, command: &str, cron: &str) -> TaskConfig {
     TaskConfig {
         name: name.to_string(),
         enabled: true,
         command: command.to_string(),
-        // 计划触发用不到：这里只验证运行路径，cron 时间由单元测试覆盖
-        cron: "* * * * *".to_string(),
+        cron: cron.to_string(),
         jitter: 0,
         timeout: 10,
         overlap: "skip".to_string(),
@@ -37,14 +36,18 @@ fn wait_for(path: &Path, needle: &str) -> bool {
     false
 }
 
-#[test]
-fn run_now_starts_the_task_and_writes_its_output() {
-    let base = std::env::temp_dir().join(format!("cronlet-it-{}", std::process::id()));
+fn scratch(tag: &str) -> std::path::PathBuf {
+    let base = std::env::temp_dir().join(format!("cronlet-it-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
+    base
+}
 
+#[test]
+fn run_now_starts_the_task_and_writes_its_output() {
+    let base = scratch("runnow");
     let config = RunnerConfig {
-        tasks: vec![task("hello", "echo hello")],
+        tasks: vec![task("hello", "echo hello", "0 * * * * *")],
         ..RunnerConfig::default()
     };
 
@@ -70,13 +73,34 @@ fn run_now_starts_the_task_and_writes_its_output() {
 }
 
 #[test]
-fn run_now_reports_an_unknown_task() {
-    let base = std::env::temp_dir().join(format!("cronlet-it-unknown-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).unwrap();
-
+fn scheduler_fires_on_the_cron_schedule() {
+    let base = scratch("schedule");
     let config = RunnerConfig {
-        tasks: vec![task("hello", "echo hello")],
+        // 每秒触发，测试不用等整分钟
+        tasks: vec![task("tick", "echo tick", "*/1 * * * * *")],
+        ..RunnerConfig::default()
+    };
+
+    let log = Arc::new(Log::new(base.join("logs")));
+    let scheduler = Scheduler::new(config, log, base.clone());
+    scheduler.start();
+
+    let found = wait_for(
+        &base.join("logs").join("task-tick.jsonl"),
+        "\"line\":\"tick\"",
+    );
+    scheduler.stop();
+
+    assert!(found, "调度没有按 cron 触发");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn run_now_reports_an_unknown_task() {
+    let base = scratch("unknown");
+    let config = RunnerConfig {
+        tasks: vec![task("hello", "echo hello", "0 * * * * *")],
         ..RunnerConfig::default()
     };
 

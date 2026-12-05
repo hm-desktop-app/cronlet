@@ -66,8 +66,10 @@ code-reviews/
 
 ## 构建与部署
 
-- 版本号形式 `yyyy.MM.dd-N`：日期为发版当天，`N` 是当日第几个发版构建，从 1 开始；写在 `src/Cronlet/Cronlet.csproj` 的 `<Version>`，标签为 `v<版本>`。
-- 每次构建通过后一律用 `publish.ps1` 覆盖 `S:\local\app\cronlet\content`，让 live 跟上当前代码；替换前先停掉运行中的实例。
+- 版本号形式 `yyyy.MM.dd-N`：日期为发版当天，`N` 是当日第几个发版构建，从 1 开始；写在 `Cargo.toml` 的 `version`，标签为 `v<版本>`。
+- 构建与测试：`cargo build --release`、`cargo test`，提交前跑 `cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings`。
+- 每次构建通过后把 `target/release/cronlet.exe` 覆盖到 `S:\local\app\cronlet\content`，让 live 跟上当前代码；替换前先停掉运行中的实例。
+- `.prototype/` 是已退役的 .NET 实现，不参与构建，也不进版本库。
 
 ## 触发约定
 

@@ -1,7 +1,7 @@
 //! 配置校验。命令本身交给 cmd 执行，这里不预检任务能不能跑起来。
 
 use crate::config::{RunnerConfig, TaskConfig};
-use crate::cron::CronExpr;
+use crate::cron_expr;
 use chrono::Utc;
 use std::path::Path;
 
@@ -79,11 +79,11 @@ fn validate_task<'a>(task: &'a TaskConfig, names: &mut Vec<&'a str>) -> Result<(
         return Err(format!("任务 {label}: 工作目录不存在: {cwd}"));
     }
 
-    let cron = CronExpr::parse(&task.cron)
-        .map_err(|e| format!("任务 {label}: cron 非法 ({}): {e}", task.cron))?;
+    let schedule =
+        cron_expr::parse(&task.cron).map_err(|error| format!("任务 {label}: {error}"))?;
 
     // 语法合法但永远不触发的表达式（例如 2 月 31 日）在这里就拦掉
-    if task.enabled && cron.next_after(Utc::now()).is_none() {
+    if task.enabled && cron_expr::next_after(&schedule, Utc::now()).is_none() {
         return Err(format!("任务 {label}: cron 永远不会触发 ({})", task.cron));
     }
 
@@ -130,7 +130,7 @@ mod tests {
 
     #[test]
     fn accepts_a_valid_task() {
-        assert!(validate(&config(vec![task("a-1", "*/5 * * * *")])).is_ok());
+        assert!(validate(&config(vec![task("a-1", "0 */5 * * * *")])).is_ok());
     }
 
     #[test]
@@ -142,20 +142,20 @@ mod tests {
 
     #[test]
     fn rejects_missing_name() {
-        assert!(validate(&config(vec![task("  ", "*/5 * * * *")])).is_err());
+        assert!(validate(&config(vec![task("  ", "0 */5 * * * *")])).is_err());
     }
 
     #[test]
     fn rejects_bad_name_characters() {
-        assert!(validate(&config(vec![task("a b", "*/5 * * * *")])).is_err());
-        assert!(validate(&config(vec![task("a/b", "*/5 * * * *")])).is_err());
+        assert!(validate(&config(vec![task("a b", "0 */5 * * * *")])).is_err());
+        assert!(validate(&config(vec![task("a/b", "0 */5 * * * *")])).is_err());
     }
 
     #[test]
     fn rejects_duplicate_names_case_insensitively() {
         let err = validate(&config(vec![
-            task("Abc", "* * * * *"),
-            task("abc", "* * * * *"),
+            task("Abc", "0 * * * * *"),
+            task("abc", "0 * * * * *"),
         ]))
         .unwrap_err();
         assert!(err.contains("重复"));
@@ -163,43 +163,43 @@ mod tests {
 
     #[test]
     fn rejects_empty_command() {
-        let mut t = task("a", "* * * * *");
+        let mut t = task("a", "0 * * * * *");
         t.command = "  ".to_string();
         assert!(validate(&config(vec![t])).is_err());
     }
 
     #[test]
     fn rejects_negative_jitter_and_timeout() {
-        let mut t = task("a", "* * * * *");
+        let mut t = task("a", "0 * * * * *");
         t.jitter = -1;
         assert!(validate(&config(vec![t])).is_err());
 
-        let mut t = task("a", "* * * * *");
+        let mut t = task("a", "0 * * * * *");
         t.timeout = -1;
         assert!(validate(&config(vec![t])).is_err());
     }
 
     #[test]
     fn rejects_timeout_over_thirty_days() {
-        let mut t = task("a", "* * * * *");
+        let mut t = task("a", "0 * * * * *");
         t.timeout = MAX_TIMEOUT_SECONDS + 1;
         assert!(validate(&config(vec![t])).is_err());
 
-        let mut t = task("a", "* * * * *");
+        let mut t = task("a", "0 * * * * *");
         t.timeout = MAX_TIMEOUT_SECONDS;
         assert!(validate(&config(vec![t])).is_ok());
     }
 
     #[test]
     fn rejects_unknown_overlap() {
-        let mut t = task("a", "* * * * *");
+        let mut t = task("a", "0 * * * * *");
         t.overlap = "restart".to_string();
         assert!(validate(&config(vec![t])).is_err());
     }
 
     #[test]
     fn rejects_missing_cwd() {
-        let mut t = task("a", "* * * * *");
+        let mut t = task("a", "0 * * * * *");
         t.cwd = Some("S:\\definitely\\missing\\dir".to_string());
         assert!(validate(&config(vec![t])).is_err());
     }
@@ -211,9 +211,9 @@ mod tests {
 
     #[test]
     fn rejects_impossible_cron_when_enabled() {
-        assert!(validate(&config(vec![task("a", "0 0 31 2 *")])).is_err());
+        assert!(validate(&config(vec![task("a", "0 0 0 31 2 *")])).is_err());
 
-        let mut t = task("a", "0 0 31 2 *");
+        let mut t = task("a", "0 0 0 31 2 *");
         t.enabled = false;
         assert!(validate(&config(vec![t])).is_ok());
     }
