@@ -54,6 +54,19 @@ impl Utf8Decoder {
 
         out
     }
+
+    /// 流结束时调用：残留的半截序列按一个替换字符交出去。
+    ///
+    /// .NET 的 StreamReader 在流末尾遇到被切断的多字节字符时也是这么处理的，
+    /// 直接把 pending 丢掉会让最后半个字符无声消失。
+    pub fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+
+        self.pending.clear();
+        "\u{fffd}".to_string()
+    }
 }
 
 #[cfg(test)]
@@ -80,5 +93,13 @@ mod tests {
         let mut decoder = Utf8Decoder::new();
         assert_eq!(decoder.push(b"hello"), "hello");
         assert_eq!(decoder.push(b" world"), " world");
+    }
+
+    #[test]
+    fn incomplete_tail_becomes_one_replacement_character_at_eof() {
+        let mut decoder = Utf8Decoder::new();
+        assert_eq!(decoder.push(&"作".as_bytes()[..2]), "");
+        assert_eq!(decoder.finish(), "\u{fffd}");
+        assert_eq!(decoder.finish(), "");
     }
 }

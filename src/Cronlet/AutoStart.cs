@@ -24,11 +24,12 @@ internal static class AutoStart
 
     /// <summary>
     /// 按配置值修正 Run 键：真则指向当前 exe，假则删掉。
-    /// 已经一致时不动，避免每次启动都写一遍注册表。
+    /// 开启且已经一致时不动，避免每次启动都写一遍注册表；关闭时一律删除，
+    /// 因为"值存在但指向别处"同样必须清掉，否则下次登录还会拉起旧路径。
     /// </summary>
     internal static void Sync(bool enabled)
     {
-        if (enabled == IsEnabled()) return;
+        if (enabled && IsEnabled()) return;
         Set(enabled);
     }
 

@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -28,6 +28,9 @@ const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_UI_MESSAGE: u32 = WM_APP + 2;
 const TRAY_ICON_ID: u32 = 1;
 const MENU_ID_BASE: usize = 1;
+
+/// explorer.exe 重启后广播的消息 id，运行期由 RegisterWindowMessageW 决定。
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 pub struct Balloon {
     pub title: String,
@@ -111,6 +114,12 @@ pub fn run(mut state: TrayState, hwnd_cell: Arc<AtomicIsize>) -> i32 {
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let class_name = wide("CronletTrayWindow");
+        let taskbar_message = wide("TaskbarCreated");
+
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(taskbar_message.as_ptr()),
+            Ordering::SeqCst,
+        );
 
         let window_class = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
@@ -142,17 +151,12 @@ pub fn run(mut state: TrayState, hwnd_cell: Arc<AtomicIsize>) -> i32 {
         }
 
         let icon_handle = state.icon;
-        let tip = format!("Cronlet {}", state.version);
 
         state.hwnd = hwnd;
         let boxed = Box::into_raw(Box::new(state));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, boxed as isize);
 
-        let mut nid = base_nid(hwnd, icon_handle);
-        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        nid.uCallbackMessage = WM_TRAY;
-        copy_wide(&mut nid.szTip, &tip);
-        Shell_NotifyIconW(NIM_ADD, &nid);
+        add_icon(hwnd);
 
         hwnd_cell.store(hwnd as isize, Ordering::SeqCst);
 
@@ -162,9 +166,20 @@ pub fn run(mut state: TrayState, hwnd_cell: Arc<AtomicIsize>) -> i32 {
             DispatchMessageW(&message);
         }
 
-        Shell_NotifyIconW(NIM_DELETE, &nid);
+        Shell_NotifyIconW(NIM_DELETE, &base_nid(hwnd, icon_handle));
         0
     }
+}
+
+/// 注册托盘图标。explorer.exe 重启后图标会被清掉，收到 TaskbarCreated 时要再调一次。
+unsafe fn add_icon(hwnd: HWND) {
+    let Some(state) = state_mut(hwnd) else { return };
+
+    let mut nid = base_nid(hwnd, state.icon);
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    copy_wide(&mut nid.szTip, &format!("Cronlet {}", state.version));
+    Shell_NotifyIconW(NIM_ADD, &nid);
 }
 
 unsafe extern "system" fn wndproc(
@@ -195,6 +210,10 @@ unsafe extern "system" fn wndproc(
                 drop(Box::from_raw(pointer as *mut TrayState));
             }
             PostQuitMessage(0);
+            0
+        }
+        other if other != 0 && other == TASKBAR_CREATED.load(Ordering::SeqCst) => {
+            add_icon(hwnd);
             0
         }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
@@ -401,11 +420,16 @@ fn reload_async(hwnd: HWND, state: &TrayState) {
                 Ok((autostart, enabled)) => {
                     log.event("config-reload", &[("tasks", Value::from(enabled as i64))]);
                     queue.push_back(UiMessage::Autostart(autostart));
-                    queue.push_back(UiMessage::Balloon(Balloon {
-                        title: "Cronlet".to_string(),
-                        message: "配置已重载".to_string(),
-                        kind: NIIF_INFO,
-                    }));
+
+                    // 配置是 Run 键的唯一事实来源，重载同样要把它修正回来
+                    if let Err(error) = autostart::sync(autostart) {
+                        log.event("autostart-sync-failed", &[("message", Value::Str(&error))]);
+                        queue.push_back(UiMessage::Balloon(Balloon {
+                            title: "Cronlet".to_string(),
+                            message: format!("同步开机启动失败：{error}"),
+                            kind: NIIF_ERROR,
+                        }));
+                    }
                 }
                 Err(error) => {
                     log.event("config-error", &[("message", Value::Str(&error))]);

@@ -24,9 +24,12 @@ pub fn is_enabled() -> Result<bool, String> {
     }
 }
 
-/// 让注册表与配置一致。值已经一致时不写注册表。
+/// 让注册表与配置一致。
+///
+/// 开启时值已经是当前 exe 就不动，避免每次启动都写注册表；关闭时一律删除——
+/// "值存在但指向别处"也必须清掉，否则下次登录还会拉起旧路径。
 pub fn sync(enabled: bool) -> Result<(), String> {
-    if enabled == is_enabled()? {
+    if enabled && is_enabled()? {
         return Ok(());
     }
 

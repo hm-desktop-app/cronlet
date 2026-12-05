@@ -46,8 +46,7 @@ cron = "*/5 * * * *"                # 分 时 日 月 周（本地时区）
 jitter = 10                         # 0..jitter 秒随机延迟，不会推过下一次触发
 timeout = 60                        # 秒，0 表示不限制
 overlap = "skip"                    # skip | kill | queue
-cwd = ""                            # 工作目录，空则用 exe 目录
-"##;
+cwd = ""                            # 工作目录，空则用 exe 目录"##;
 
 const TOP_KEYS: [&str; 5] = [
     "autostart",
@@ -165,10 +164,35 @@ pub fn load_or_create(path: &Path) -> Result<RunnerConfig, String> {
 
 fn read_config_text(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|e| format!("读取配置失败: {e}"))?;
-    let text = String::from_utf8(bytes).map_err(|_| "配置文件不是 UTF-8 编码".to_string())?;
+    let text = decode(&bytes)?;
 
     // 记事本可能写 BOM，TOML 解析器不接受
     Ok(text.trim_start_matches('\u{feff}').to_string())
+}
+
+/// 按 BOM 分派编码。.NET 的 File.ReadAllText 认得 UTF-16，记事本"另存为 Unicode"
+/// 写出来的就是它，所以这里也要认。
+fn decode(bytes: &[u8]) -> Result<String, String> {
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => from_utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => from_utf16(rest, u16::from_be_bytes),
+        _ => String::from_utf8(bytes.to_vec())
+            .map_err(|_| "配置文件不是 UTF-8 或带 BOM 的 UTF-16 编码".to_string()),
+    }
+}
+
+fn from_utf16(rest: &[u8], unit: fn([u8; 2]) -> u16) -> Result<String, String> {
+    if !rest.len().is_multiple_of(2) {
+        return Err("配置文件不是 UTF-8 或带 BOM 的 UTF-16 编码".to_string());
+    }
+
+    let units: Vec<u16> = rest
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| unit(*pair))
+        .collect();
+    String::from_utf16(&units).map_err(|_| "配置文件含无效的 UTF-16 序列".to_string())
 }
 
 pub fn parse(text: &str) -> Result<RunnerConfig, String> {
@@ -387,5 +411,28 @@ mod tests {
         let once = set_autostart_text("[[tasks]]\n", true);
         let twice = set_autostart_text(&once, true);
         assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn template_ends_without_a_trailing_newline() {
+        // 与 .NET 版写出的模板逐字节一致
+        assert!(!DEFAULT_TEMPLATE.ends_with('\n'));
+    }
+
+    #[test]
+    fn decodes_utf16_with_bom() {
+        let text = "autostart = true\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+
+        assert_eq!(decode(&bytes).unwrap(), text);
+    }
+
+    #[test]
+    fn rejects_bytes_that_are_neither_utf8_nor_utf16() {
+        assert!(decode(&[0xFF]).is_err());
+        assert!(decode(&[0xFF, 0xFE, 0x41]).is_err());
     }
 }

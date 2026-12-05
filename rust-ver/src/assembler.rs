@@ -7,6 +7,8 @@ pub struct LineAssembler {
     line: String,
     capacity: usize,
     skip_next_lf: bool,
+    /// 已收下的字符数：上限按字符计，逐字符数一遍整行会让超长行退化成 O(n·容量)。
+    len: usize,
 }
 
 impl LineAssembler {
@@ -16,6 +18,7 @@ impl LineAssembler {
             line: String::new(),
             capacity: max_bytes + lookahead_chars,
             skip_next_lf: false,
+            len: 0,
         }
     }
 
@@ -39,8 +42,9 @@ impl LineAssembler {
                 }
                 _ => {
                     self.skip_next_lf = false;
-                    if self.line.chars().count() < self.capacity {
+                    if self.len < self.capacity {
                         self.line.push(c);
+                        self.len += 1;
                     }
                 }
             }
@@ -59,6 +63,7 @@ impl LineAssembler {
     }
 
     fn take_line(&mut self) -> String {
+        self.len = 0;
         std::mem::take(&mut self.line)
     }
 }

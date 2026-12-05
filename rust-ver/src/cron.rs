@@ -1,15 +1,23 @@
-//! 5 段 / 6 段 cron 表达式解析与下次触发计算。
+//! 5 段 cron 表达式解析与下次触发计算。
 //!
 //! 语义对齐 Cronos 0.13（Cronlet 的 .NET 实现）：
-//! - 5 段为 "分 时 日 月 周"，6 段在最前面多一个"秒"
+//! - 5 段为 "分 时 日 月 周"
 //! - 日与周同时受限时取交集（AND），不是 Vixie cron 的并集
 //! - 周字段 0 和 7 都表示周日，支持 SUN..SAT 与 JAN..DEC
 //! - 支持 @yearly/@monthly/@weekly/@daily/@hourly 宏
+//! - 日/周字段里的 ? 与 * 等价
+//! - 起点大于终点的区间按跨边界展开，例如 5-1 = 5..59 与 0..1
 
-use chrono::{DateTime, Datelike, Local, LocalResult, NaiveDate, TimeZone, Utc};
+use chrono::{
+    DateTime, Datelike, Duration, Local, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone,
+    Utc,
+};
 
-/// 一次搜索最多看多少天。2 月 29 日最长要等 8 年，取 8 年 + 1 天。
-const MAX_SEARCH_DAYS: i64 = 366 * 8 + 1;
+/// 一次搜索最多看多少天。
+///
+/// 格里历的日期与星期组合 400 年一循环，因此 400 年内没有命中的表达式永远不会触发。
+/// 按天推进 14 万次只是毫秒级，比"猜一个更小的年限"稳妥。
+const MAX_SEARCH_DAYS: i64 = 366 * 400 + 1;
 
 const MONTH_NAMES: [&str; 12] = [
     "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
@@ -40,7 +48,6 @@ impl Field {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronExpr {
-    seconds: Field,
     minutes: Field,
     hours: Field,
     days_of_month: Field,
@@ -56,15 +63,10 @@ impl CronExpr {
         let text = expand_macro(expression)?;
         let fields: Vec<&str> = text.split_whitespace().collect();
 
-        let (seconds, minutes, hours, dom, months, dow) = match fields.len() {
-            5 => ("0", fields[0], fields[1], fields[2], fields[3], fields[4]),
-            6 => (
-                fields[0], fields[1], fields[2], fields[3], fields[4], fields[5],
-            ),
-            n => return Err(format!("cron 需要 5 段或 6 段，实际 {n} 段")),
+        let [minutes, hours, dom, months, dow] = fields[..] else {
+            return Err(format!("cron 需要 5 段，实际 {} 段", fields.len()));
         };
 
-        let seconds = parse_field(seconds, 0, 59, &[])?;
         let minutes = parse_field(minutes, 0, 59, &[])?;
         let hours = parse_field(hours, 0, 23, &[])?;
         let (days_of_month, dom_restricted) = parse_field_restricted(dom, 1, 31, &[])?;
@@ -78,7 +80,6 @@ impl CronExpr {
         }
 
         Ok(CronExpr {
-            seconds,
             minutes,
             hours,
             days_of_month,
@@ -135,42 +136,71 @@ impl CronExpr {
     fn first_time_on<Tz: TimeZone>(
         &self,
         date: NaiveDate,
-        start: &chrono::NaiveDateTime,
+        start: &NaiveDateTime,
         from: DateTime<Utc>,
         timezone: &Tz,
     ) -> Option<DateTime<Utc>> {
         for hour in self.hours.ascending() {
             for minute in self.minutes.ascending() {
-                for second in self.seconds.ascending() {
-                    let naive = date.and_hms_opt(hour, minute, second)?;
+                let naive = date.and_hms_opt(hour, minute, 0)?;
 
-                    // 第一天只保留晚于起始时刻的候选
-                    if naive < *start {
-                        continue;
-                    }
+                // 第一天只保留晚于起始时刻的候选
+                if naive < *start {
+                    continue;
+                }
 
-                    let candidate = match timezone.from_local_datetime(&naive) {
-                        LocalResult::Single(dt) => Some(dt.with_timezone(&Utc)),
-                        LocalResult::Ambiguous(earlier, later) => {
-                            let first = earlier.with_timezone(&Utc);
-                            let second = later.with_timezone(&Utc);
-                            Some(if first > from { first } else { second })
-                        }
-                        // 夏令时跳过的本地时间不存在
-                        LocalResult::None => None,
-                    };
-
-                    if let Some(utc) = candidate
-                        && utc > from
-                    {
-                        return Some(utc);
-                    }
+                let utc = resolve_local(timezone, naive);
+                if utc > from {
+                    return Some(utc);
                 }
             }
         }
 
         None
     }
+}
+
+/// 把本地墙钟时刻换成 UTC 瞬时，语义对齐 Cronos：
+///
+/// - 重复小时（秋季回拨）按墙钟只走一遍，取靠前的那个实例；
+/// - 缺口里的时刻不存在（春季前拨），夹到切换发生的瞬时。
+fn resolve_local<Tz: TimeZone>(timezone: &Tz, naive: NaiveDateTime) -> DateTime<Utc> {
+    match timezone.from_local_datetime(&naive) {
+        LocalResult::Single(dt) => dt.with_timezone(&Utc),
+        LocalResult::Ambiguous(earlier, _) => earlier.with_timezone(&Utc),
+        LocalResult::None => transition_instant(timezone, naive),
+    }
+}
+
+/// 本地时刻落在夏令时缺口里时，二分出偏移量跳变的那一刻。
+///
+/// 缺口前一天的偏移与缺口后一天的偏移分别落在跳变两侧，取定区间后二分即可，
+/// 只在切换当天被调用。
+fn transition_instant<Tz: TimeZone>(timezone: &Tz, naive: NaiveDateTime) -> DateTime<Utc> {
+    let before = timezone
+        .offset_from_utc_datetime(&(naive - Duration::hours(24)))
+        .fix();
+    let after = timezone
+        .offset_from_utc_datetime(&(naive + Duration::hours(24)))
+        .fix();
+
+    let mut before_side = naive - after;
+    let mut after_side = naive - before;
+
+    for _ in 0..64 {
+        if after_side <= before_side {
+            break;
+        }
+
+        let middle = before_side + (after_side - before_side) / 2;
+        if timezone.offset_from_utc_datetime(&middle).fix() == after {
+            after_side = middle;
+        } else {
+            before_side = middle;
+        }
+    }
+
+    Utc.from_utc_datetime(&after_side)
 }
 
 fn expand_macro(expression: &str) -> Result<String, String> {
@@ -197,7 +227,8 @@ fn parse_field_restricted(
     max: u32,
     names: &[&str],
 ) -> Result<(Field, bool), String> {
-    let restricted = spec.trim() != "*";
+    let trimmed = spec.trim();
+    let restricted = trimmed != "*" && trimmed != "?";
     Ok((parse_field(spec, min, max, names)?, restricted))
 }
 
@@ -224,7 +255,8 @@ fn parse_field(spec: &str, min: u32, max: u32, names: &[&str]) -> Result<Field, 
             None => (item, 1),
         };
 
-        let (low, high) = if base == "*" {
+        // ? 与 * 等价（Cronos 接受这种 Quartz 风格写法）
+        let (low, high) = if base == "*" || base == "?" {
             (min, max)
         } else if let Some((left, right)) = base.split_once('-') {
             (
@@ -237,14 +269,22 @@ fn parse_field(spec: &str, min: u32, max: u32, names: &[&str]) -> Result<Field, 
             (value, if has_step { max } else { value })
         };
 
-        if low > high {
-            return Err(format!("cron 范围起点大于终点: {item}"));
-        }
+        if low <= high {
+            let mut value = low;
+            while value <= high {
+                field.set(value);
+                value += step;
+            }
+        } else {
+            // 起点大于终点：按跨边界展开，步长越过上界后从下界继续
+            let span = max - min + 1;
+            let total = (max - low + 1) + (high - min + 1);
 
-        let mut value = low;
-        while value <= high {
-            field.set(value);
-            value += step;
+            let mut offset = 0;
+            while offset < total {
+                field.set(min + (low - min + offset) % span);
+                offset += step;
+            }
         }
     }
 
@@ -279,15 +319,15 @@ fn parse_value(text: &str, names: &[&str], min: u32, max: u32) -> Result<u32, St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use chrono::{FixedOffset, TimeZone};
 
     fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
     }
 
     /// 固定按 UTC+8 计算，避免测试结果随机器/CI 的时区变化。
-    fn fixed_offset() -> chrono::FixedOffset {
-        chrono::FixedOffset::east_opt(8 * 3600).unwrap()
+    fn fixed_offset() -> FixedOffset {
+        FixedOffset::east_opt(8 * 3600).unwrap()
     }
 
     fn next_n(expr: &str, from: DateTime<Utc>, n: usize) -> Vec<DateTime<Utc>> {
@@ -446,16 +486,71 @@ mod tests {
     }
 
     #[test]
-    fn six_field_expression_has_seconds() {
-        let got = next_n("*/5 * * * * *", utc(2026, 12, 5, 0, 0), 3);
+    fn question_mark_is_a_wildcard() {
+        // Cronos 0.13 在五个字段里都接受 ?，与 * 等价
+        for (with_question, with_star) in [
+            ("? * * * *", "* * * * *"),
+            ("0 ? * * *", "0 * * * *"),
+            ("0 0 ? * MON", "0 0 * * MON"),
+            ("0 0 1 * ?", "0 0 1 * *"),
+        ] {
+            assert_eq!(
+                next_n(with_question, utc(2026, 12, 5, 0, 0), 3),
+                next_n(with_star, utc(2026, 12, 5, 0, 0), 3),
+                "{with_question} 应当等价于 {with_star}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrapping_range_crosses_the_boundary() {
+        // 5-1 = 5..59 与 0..1
+        let got = next_n("5-1 * * * *", utc(2026, 12, 5, 0, 0), 4);
         assert_eq!(
             got,
             vec![
-                utc(2026, 12, 5, 0, 0) + chrono::Duration::seconds(5),
-                utc(2026, 12, 5, 0, 0) + chrono::Duration::seconds(10),
-                utc(2026, 12, 5, 0, 0) + chrono::Duration::seconds(15)
+                utc(2026, 12, 5, 0, 1),
+                utc(2026, 12, 5, 0, 5),
+                utc(2026, 12, 5, 0, 6),
+                utc(2026, 12, 5, 0, 7)
             ]
         );
+    }
+
+    #[test]
+    fn wrapping_range_continues_the_step_across_the_boundary() {
+        // 10-5/3 = 10,13,...,58,1,4：步长越过上界后从下界继续
+        let got = next_n("10-5/3 * * * *", utc(2026, 12, 5, 0, 0), 4);
+        assert_eq!(
+            got,
+            vec![
+                utc(2026, 12, 5, 0, 1),
+                utc(2026, 12, 5, 0, 4),
+                utc(2026, 12, 5, 0, 10),
+                utc(2026, 12, 5, 0, 13)
+            ]
+        );
+    }
+
+    #[test]
+    fn wrapping_weekday_range() {
+        // SAT-SUN = 6,7,0；7 折成 0 后与 SUN 相同
+        assert_eq!(
+            next_n("0 0 * * SAT-SUN", utc(2026, 12, 5, 0, 0), 4),
+            vec![
+                utc(2026, 12, 5, 16, 0),
+                utc(2026, 12, 11, 16, 0),
+                utc(2026, 12, 12, 16, 0),
+                utc(2026, 12, 18, 16, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn searches_more_than_a_decade_for_a_rare_date() {
+        // 2 月 29 日且是周一：下一次在 2044 年，远超"闰年最长 8 年"
+        let got = next_n("0 0 29 2 MON", utc(2026, 12, 5, 0, 0), 2);
+        assert_eq!(got, vec![utc(2044, 2, 28, 16, 0), utc(2072, 2, 28, 16, 0)]);
     }
 
     #[test]
@@ -463,6 +558,7 @@ mod tests {
         for bad in [
             "",
             "* * * *",
+            "* * * * * *",
             "60 * * * *",
             "* * * * 8",
             "*/0 * * * *",
@@ -471,5 +567,116 @@ mod tests {
         ] {
             assert!(CronExpr::parse(bad).is_err(), "应当拒绝: {bad}");
         }
+    }
+
+    /// 只在 2026 年按美国太平洋规则跳变的时区：3-08 10:00Z 前拨、11-01 09:00Z 回拨。
+    #[derive(Clone, Debug)]
+    struct Pacific;
+
+    fn pst() -> FixedOffset {
+        FixedOffset::west_opt(8 * 3600).unwrap()
+    }
+
+    fn pdt() -> FixedOffset {
+        FixedOffset::west_opt(7 * 3600).unwrap()
+    }
+
+    impl TimeZone for Pacific {
+        type Offset = FixedOffset;
+
+        fn from_offset(_: &FixedOffset) -> Self {
+            Pacific
+        }
+
+        fn offset_from_local_date(&self, local: &NaiveDate) -> LocalResult<Self::Offset> {
+            self.offset_from_local_datetime(&local.and_hms_opt(0, 0, 0).unwrap())
+        }
+
+        fn offset_from_utc_date(&self, utc: &NaiveDate) -> Self::Offset {
+            self.offset_from_utc_datetime(&utc.and_hms_opt(0, 0, 0).unwrap())
+        }
+
+        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<Self::Offset> {
+            let candidates = [pst(), pdt()]
+                .into_iter()
+                .filter(|offset| {
+                    let utc = *local - *offset;
+                    self.offset_from_utc_datetime(&utc) == *offset
+                })
+                .collect::<Vec<_>>();
+
+            match candidates[..] {
+                [] => LocalResult::None,
+                [only] => LocalResult::Single(only),
+                [a, b] => {
+                    // 偏移更大的那个对应更早的 UTC 瞬时
+                    if a.local_minus_utc() > b.local_minus_utc() {
+                        LocalResult::Ambiguous(a, b)
+                    } else {
+                        LocalResult::Ambiguous(b, a)
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> Self::Offset {
+            let start = NaiveDate::from_ymd_opt(2026, 3, 8)
+                .unwrap()
+                .and_hms_opt(10, 0, 0)
+                .unwrap();
+            let end = NaiveDate::from_ymd_opt(2026, 11, 1)
+                .unwrap()
+                .and_hms_opt(9, 0, 0)
+                .unwrap();
+
+            if *utc >= start && *utc < end {
+                pdt()
+            } else {
+                pst()
+            }
+        }
+    }
+
+    #[test]
+    fn dst_gap_collapses_to_the_transition_instant() {
+        // .NET 版把 02:30 夹到切换瞬时（10:00Z，本地其实是 03:00），而不是整天跳过
+        let expression = CronExpr::parse("30 2 * * *").unwrap();
+        assert_eq!(
+            expression
+                .next_after_in(utc(2026, 3, 8, 9, 30), &Pacific)
+                .unwrap(),
+            utc(2026, 3, 8, 10, 0)
+        );
+
+        // 缺口只出现一次的那天也一样
+        let expression = CronExpr::parse("0 2 8 3 *").unwrap();
+        assert_eq!(
+            expression
+                .next_after_in(utc(2026, 3, 8, 9, 30), &Pacific)
+                .unwrap(),
+            utc(2026, 3, 8, 10, 0)
+        );
+    }
+
+    #[test]
+    fn dst_repeated_hour_runs_once() {
+        // 秋季回拨：01:30 的第一次已经跑过，下一次是第二天的 01:30
+        let expression = CronExpr::parse("30 1 * * *").unwrap();
+        assert_eq!(
+            expression
+                .next_after_in(utc(2026, 11, 1, 8, 30), &Pacific)
+                .unwrap(),
+            utc(2026, 11, 2, 9, 30)
+        );
+
+        // 回拨前一刻（01:29 PDT）排到的是第一个 01:30
+        let expression = CronExpr::parse("30 1 * * *").unwrap();
+        assert_eq!(
+            expression
+                .next_after_in(utc(2026, 11, 1, 8, 29), &Pacific)
+                .unwrap(),
+            utc(2026, 11, 1, 8, 30)
+        );
     }
 }

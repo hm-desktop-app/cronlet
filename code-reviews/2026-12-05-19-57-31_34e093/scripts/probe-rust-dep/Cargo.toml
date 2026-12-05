@@ -1,0 +1,10 @@
+[package]
+name = "probe-rust-dep"
+version = "0.0.0"
+edition = "2021"
+
+# REPO 占位符由 run-jitter-probe.ps1 替换成仓库绝对路径（指向 rust-ver）
+[dependencies]
+cronlet = { path = "REPO/rust-ver" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+

@@ -2,17 +2,19 @@
 //! 循环睡到最近到期时间，执行到期任务，再排下一次。
 //!
 //! 并发模型：所有调度状态（队列、配置、运行计数、补跑、重载与停止标志）只由一把
-//! Mutex 保护。锁内只做状态变更；进程启动、等待与日志写入都在锁外完成。
+//! Mutex 保护。锁内只做状态变更；进程启动、等待与日志写入都在锁外完成——日志要开
+//! 文件、可能要轮转，把它留在临界区里会连带卡住托盘菜单。
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::os::windows::io::AsRawHandle;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 
@@ -20,7 +22,7 @@ use crate::config::{RunnerConfig, TaskConfig};
 use crate::cron::CronExpr;
 use crate::job::ChildJob;
 use crate::log::{Log, Value};
-use crate::process;
+use crate::process::{self, ProcessHandle};
 
 /// 一次计划触发：任务名与 UTC 时间。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,7 +59,6 @@ struct Inner {
     queue: BinaryHeap<Reverse<Scheduled>>,
     states: HashMap<usize, TaskState>,
     deferred: HashSet<usize>,
-    running_refs: Vec<Arc<TaskConfig>>,
     running: usize,
     run_seq: u64,
     reloading: bool,
@@ -70,8 +71,25 @@ struct TaskState {
     pending: bool,
     run_id: u64,
     last_exit: Option<i32>,
+    /// 当前这次运行的终止手段：Job 覆盖整棵进程树，进程句柄兜底。
+    handle: Option<Arc<RunHandle>>,
+}
+
+struct RunHandle {
     job: Option<Arc<ChildJob>>,
-    pid: Option<u32>,
+    process: Option<ProcessHandle>,
+}
+
+impl RunHandle {
+    /// 先直接结束主进程（立竿见影），再终止 Job（覆盖已经脱离父进程的后代）。
+    fn terminate(&self) {
+        if let Some(process) = &self.process {
+            process.terminate();
+        }
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -113,6 +131,16 @@ enum Fire {
     Overlap(&'static str),
 }
 
+/// 锁内攒下来的日志事件。锁内不写盘，出锁后由 Scheduler::flush 落盘。
+enum Event {
+    Overlap(String, &'static str),
+    Rerun(String),
+    EnqueueError(String, String),
+    ScheduleNone(String, String),
+}
+
+type Plan = (Arc<TaskConfig>, u64, Option<&'static str>);
+
 impl Scheduler {
     pub fn new(config: RunnerConfig, log: Arc<Log>, base: PathBuf) -> Arc<Self> {
         let tasks: Vec<Arc<TaskConfig>> = config.tasks.iter().cloned().map(Arc::new).collect();
@@ -124,7 +152,6 @@ impl Scheduler {
                 queue: BinaryHeap::new(),
                 states: HashMap::new(),
                 deferred: HashSet::new(),
-                running_refs: Vec::new(),
                 running: 0,
                 run_seq: 0,
                 reloading: false,
@@ -139,20 +166,27 @@ impl Scheduler {
 
     /// 托盘就绪后接上通知回调；headless 下保持为空。
     pub fn set_notification_sink(&self, sink: NotificationSink) {
-        *self.sink.lock().unwrap() = Some(sink);
+        *self
+            .sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sink);
     }
 
     /// 启动调度：初始入队在返回前完成，后台循环只消费队列。
     pub fn start(self: &Arc<Self>) {
+        let mut events = Vec::new();
+
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock();
             let tasks: Vec<Arc<TaskConfig>> = inner.tasks.clone();
             for task in tasks {
                 if task.enabled {
-                    enqueue_locked(&mut inner, &task, &self.log);
+                    enqueue_locked(&mut inner, &task, &mut events);
                 }
             }
         }
+
+        self.flush(events);
 
         let this = Arc::clone(self);
         thread::spawn(move || this.loop_thread());
@@ -160,42 +194,43 @@ impl Scheduler {
 
     /// 停止调度：先置停止标志，再结束所有正在运行的进程组。
     pub fn stop(&self) {
-        let jobs = {
-            let mut inner = self.inner.lock().unwrap();
+        let handles = {
+            let mut inner = self.lock();
             inner.stop = true;
             inner
                 .states
                 .values()
-                .filter_map(|state| state.job.clone())
+                .filter_map(|state| state.handle.clone())
                 .collect::<Vec<_>>()
         };
 
         self.cond.notify_all();
 
-        // Job 先终止：它覆盖已经脱离父进程的后代
-        for job in jobs {
-            job.terminate();
+        for handle in handles {
+            handle.terminate();
         }
     }
 
     /// 运行期重载：暂停派发，等所有任务结束（最多 30 秒），再原子替换配置并重排。
     pub fn reload(self: &Arc<Self>, new_config: RunnerConfig) -> Result<(), String> {
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock();
             inner.reloading = true;
         }
         self.cond.notify_all();
 
         let deadline = Instant::now() + Duration::from_secs(30);
-        let mut inner = self.inner.lock().unwrap();
+        let mut events = Vec::new();
+        let mut inner = self.lock();
 
         while inner.running > 0 {
             let now = Instant::now();
             if now >= deadline {
-                let started = restore_deferred(&mut inner, &self.log);
+                let started = restore_deferred(&mut inner, &mut events);
                 inner.reloading = false;
                 drop(inner);
                 self.cond.notify_all();
+                self.flush(events);
 
                 for (task, run_id) in started {
                     self.spawn_run(task, run_id, None);
@@ -204,7 +239,10 @@ impl Scheduler {
                 return Err("等待当前任务结束超时（30s），已放弃重载".to_string());
             }
 
-            let (guard, _) = self.cond.wait_timeout(inner, deadline - now).unwrap();
+            let (guard, _) = self
+                .cond
+                .wait_timeout(inner, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             inner = guard;
         }
 
@@ -217,20 +255,21 @@ impl Scheduler {
         let tasks: Vec<Arc<TaskConfig>> = inner.tasks.clone();
         for task in tasks {
             if task.enabled {
-                enqueue_locked(&mut inner, &task, &self.log);
+                enqueue_locked(&mut inner, &task, &mut events);
             }
         }
 
         inner.reloading = false;
         drop(inner);
         self.cond.notify_all();
+        self.flush(events);
 
         Ok(())
     }
 
     /// 队列里各任务的下次触发（含 jitter），按时间升序取前 upcoming 条。
     pub fn upcoming(&self) -> Vec<UpcomingItem> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         let count = inner.config.upcoming.max(0) as usize;
 
         let mut items: Vec<UpcomingItem> = inner
@@ -250,10 +289,9 @@ impl Scheduler {
     /// 立即触发一个任务，不改动队列里的计划时间。
     pub fn run_now(self: &Arc<Self>, name: &str) -> RunNowResult {
         let (tx, rx) = mpsc::channel();
-        let plan: Option<(Arc<TaskConfig>, u64, Option<&'static str>)>;
 
-        {
-            let mut inner = self.inner.lock().unwrap();
+        let (task, run_id, policy) = {
+            let mut inner = self.lock();
 
             if inner.stop {
                 return RunNowResult {
@@ -294,55 +332,101 @@ impl Scheduler {
                         message: format!("{name} 还在运行，本次跳过"),
                     };
                 }
-                Fire::Started { run_id, policy } => {
-                    plan = Some((task, run_id, policy));
-                }
+                Fire::Started { run_id, policy } => (task, run_id, policy),
             }
-        }
+        };
 
-        if let Some((task, run_id, policy)) = plan {
-            self.spawn_run(task, run_id, Some(tx));
+        self.spawn_run(task, run_id, Some(tx));
 
-            if let Some(policy) = policy {
-                self.log.event(
-                    "overlap",
-                    &[("task", Value::Str(name)), ("policy", Value::Str(policy))],
-                );
-            }
+        // 启动在子线程里完成：等它有界时间，否则 pwsh 起不来时仍会报"已启动"
+        let outcome = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Ok(()),
+        };
+
+        let started = outcome.is_ok();
+        let message = match (&outcome, policy) {
+            (Ok(()), Some("kill")) => format!("已终止 {name} 的上一次运行并重新启动"),
+            (Ok(()), _) => format!("已启动 {name}"),
+            (Err(error), _) => format!("启动 {name} 失败：{error}"),
+        };
+
+        if let Some(policy) = policy {
             self.log.event(
-                "run-now",
-                &[("task", Value::Str(name)), ("started", Value::Bool(true))],
+                "overlap",
+                &[("task", Value::Str(name)), ("policy", Value::Str(policy))],
             );
-
-            // 启动在子线程里完成：等它有界时间，否则 pwsh 起不来时仍会报"已启动"
-            return match rx.recv_timeout(Duration::from_secs(1)) {
-                Ok(Ok(())) => RunNowResult {
-                    started: true,
-                    message: format!("已启动 {name}"),
-                },
-                Ok(Err(error)) => RunNowResult {
-                    started: false,
-                    message: format!("启动 {name} 失败：{error}"),
-                },
-                Err(_) => RunNowResult {
-                    started: true,
-                    message: format!("已启动 {name}"),
-                },
-            };
         }
+        self.log.event(
+            "run-now",
+            &[
+                ("task", Value::Str(name)),
+                ("started", Value::Bool(started)),
+            ],
+        );
 
-        RunNowResult {
-            started: false,
-            message: "未执行".to_string(),
+        RunNowResult { started, message }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn flush(&self, events: Vec<Event>) {
+        for event in events {
+            match event {
+                Event::Overlap(task, policy) => self.log.event(
+                    "overlap",
+                    &[("task", Value::Str(&task)), ("policy", Value::Str(policy))],
+                ),
+                Event::Rerun(task) => self.log.event("rerun", &[("task", Value::Str(&task))]),
+                Event::EnqueueError(task, message) => self.log.event(
+                    "enqueue-error",
+                    &[
+                        ("task", Value::Str(&task)),
+                        ("message", Value::Str(&message)),
+                    ],
+                ),
+                Event::ScheduleNone(task, cron) => self.log.event(
+                    "schedule-none",
+                    &[("task", Value::Str(&task)), ("cron", Value::Str(&cron))],
+                ),
+            }
         }
     }
 
+    /// 调度线程：单次迭代出错（panic）只记一条日志并重试，不让调度静默停摆。
     fn loop_thread(self: Arc<Self>) {
-        let mut inner = self.inner.lock().unwrap();
-
         loop {
+            let this = Arc::clone(&self);
+            let outcome = panic::catch_unwind(AssertUnwindSafe(|| this.loop_once()));
+
+            match outcome {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(payload) => {
+                    let message = panic_message(payload.as_ref());
+                    self.log
+                        .event("scheduler-error", &[("message", Value::Str(&message))]);
+                    thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
+    }
+
+    /// 一轮：等到期或睡到最近一次触发；返回 false 表示已停止。
+    fn loop_once(self: &Arc<Self>) -> bool {
+        let mut events = Vec::new();
+        let mut plans = Vec::new();
+
+        {
+            let mut inner = self.lock();
+
             if inner.stop {
-                return;
+                return false;
             }
 
             let next = if inner.reloading {
@@ -354,57 +438,32 @@ impl Scheduler {
             match next {
                 None => {
                     let wait = Duration::from_millis(if inner.reloading { 200 } else { 30_000 });
-                    let (guard, _) = self.cond.wait_timeout(inner, wait).unwrap();
-                    inner = guard;
+                    let (guard, _) = self
+                        .cond
+                        .wait_timeout(inner, wait)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    drop(guard);
                 }
                 Some(when) => {
                     let now = Utc::now();
                     if when <= now {
-                        self.dispatch(&mut inner);
+                        plans = dispatch(&mut inner, &mut events);
                     } else {
                         let delay = (when - now)
                             .to_std()
                             .unwrap_or(Duration::ZERO)
                             .min(Duration::from_secs(60));
-                        let (guard, _) = self.cond.wait_timeout(inner, delay).unwrap();
-                        inner = guard;
+                        let (guard, _) = self
+                            .cond
+                            .wait_timeout(inner, delay)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        drop(guard);
                     }
                 }
             }
         }
-    }
 
-    /// 所有到期任务一次性派发；启动线程在锁外创建。
-    fn dispatch(self: &Arc<Self>, inner: &mut MutexGuard<'_, Inner>) {
-        let mut plans: Vec<(Arc<TaskConfig>, u64, Option<&'static str>)> = Vec::new();
-
-        while !inner.stop && !inner.reloading {
-            let due = inner.queue.peek().map(|Reverse(s)| s.when);
-            let Some(when) = due else { break };
-            if when > Utc::now() {
-                break;
-            }
-
-            let Reverse(scheduled) = inner.queue.pop().unwrap();
-            let task = scheduled.task;
-
-            match fire_locked(inner, &task) {
-                Fire::Started { run_id, policy } => plans.push((task.clone(), run_id, policy)),
-                Fire::Overlap(policy) => {
-                    self.log.event(
-                        "overlap",
-                        &[
-                            ("task", Value::Str(&task.name)),
-                            ("policy", Value::Str(policy)),
-                        ],
-                    );
-                }
-            }
-
-            if task.enabled {
-                enqueue_locked(inner, &task, &self.log);
-            }
-        }
+        self.flush(events);
 
         for (task, run_id, policy) in plans {
             if let Some(policy) = policy {
@@ -418,6 +477,8 @@ impl Scheduler {
             }
             self.spawn_run(task, run_id, None);
         }
+
+        true
     }
 
     fn spawn_run(
@@ -487,14 +548,22 @@ impl Scheduler {
             }
         };
 
+        // 超时从进程起来之后算：与 .NET 的计时起点一致
+        let watch_from = Instant::now();
+
+        let handle = Arc::new(RunHandle {
+            job: job.clone(),
+            process: ProcessHandle::open(child.id()),
+        });
+
         let registered = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock();
             let (stop, expected) = (inner.stop, inner.states.get(&key).map(|state| state.run_id));
+
             if stop || expected != Some(run_id) {
                 false
             } else if let Some(state) = inner.states.get_mut(&key) {
-                state.job = job.clone();
-                state.pid = Some(child.id());
+                state.handle = Some(handle.clone());
                 true
             } else {
                 false
@@ -538,7 +607,7 @@ impl Scheduler {
         );
 
         let pumps = process::pump(&mut child, self.log.clone(), &task.name);
-        let expected_readers = pumps.threads.len();
+        let expected_readers = pumps.count();
 
         if let Some(sender) = startup {
             let _ = sender.send(Ok(()));
@@ -563,35 +632,23 @@ impl Scheduler {
                 }
             }
 
-            let readers_done = pumps.done.load(AtomicOrdering::SeqCst) >= expected_readers;
-            if exited && readers_done {
+            if exited && pumps.done() >= expected_readers {
                 break;
             }
 
             if let Some(limit) = timeout
-                && started.elapsed() >= limit
+                && watch_from.elapsed() >= limit
             {
                 timed_out = true;
 
                 // 先标记超时再清理：Job 覆盖已经脱离进程树的后代
-                if let Some(child_job) = &job {
-                    child_job.terminate();
-                }
-                let _ = child.kill();
+                handle.terminate();
 
                 let grace = Instant::now() + Duration::from_secs(5);
                 while Instant::now() < grace {
                     if let Ok(Some(_)) = child.try_wait() {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(20));
-                }
-
-                // 读线程可能被后代进程拖住，最多再等 2 秒
-                let grace = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < grace
-                    && pumps.done.load(AtomicOrdering::SeqCst) < expected_readers
-                {
                     thread::sleep(Duration::from_millis(20));
                 }
 
@@ -605,6 +662,12 @@ impl Scheduler {
         let _ = child.kill();
         drop(child);
         drop(job);
+
+        // 读线程可能被逃出 Job 的后代拖住：打断它们的阻塞读再回收
+        if pumps.finish() > 0 {
+            self.log
+                .event("pump-abandoned", &[("task", Value::Str(&task.name))]);
+        }
 
         self.complete(
             &task,
@@ -628,7 +691,7 @@ impl Scheduler {
         let mut rerun_policy = None;
 
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock();
             let key = key_of(task);
 
             let stop = inner.stop;
@@ -642,12 +705,12 @@ impl Scheduler {
                 .clone()
                 .unwrap_or_else(|| inner.config.notify_if.clone());
 
-            let pending = {
-                let state = inner.states.entry(key).or_default();
+            let mut pending = false;
 
+            // 重载会清空 states：收尾时不在收尾路径上重建条目，避免每次重载漏一个空壳
+            if let Some(state) = inner.states.get_mut(&key) {
                 if state.run_id == run_id {
-                    state.job = None;
-                    state.pid = None;
+                    state.handle = None;
                     state.running = false;
 
                     // 被本程序终止（overlap = kill、退出）时不再通知，也不记退出码
@@ -662,10 +725,9 @@ impl Scheduler {
                     }
                 }
 
-                let pending = state.pending;
+                pending = state.pending;
                 state.pending = false;
-                pending
-            };
+            }
 
             inner.running = inner.running.saturating_sub(1);
             if inner.running == 0 {
@@ -690,10 +752,6 @@ impl Scheduler {
                     }
                 }
             }
-
-            inner
-                .running_refs
-                .retain(|candidate| !Arc::ptr_eq(candidate, task));
         }
 
         self.log.event(
@@ -733,11 +791,25 @@ impl Scheduler {
                 ],
             );
 
-            let sink = self.sink.lock().unwrap().clone();
+            let sink = self
+                .sink
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             if let Some(sink) = sink {
                 sink(notification);
             }
         }
+    }
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "panic".to_string()
     }
 }
 
@@ -753,8 +825,8 @@ fn fire_locked(inner: &mut Inner, task: &Arc<TaskConfig>) -> Fire {
     if state.running {
         match task.overlap.as_str() {
             "kill" => {
-                if let Some(job) = &state.job {
-                    job.terminate();
+                if let Some(handle) = &state.handle {
+                    handle.terminate();
                 }
                 policy = Some("kill");
             }
@@ -770,7 +842,6 @@ fn fire_locked(inner: &mut Inner, task: &Arc<TaskConfig>) -> Fire {
     state.run_id += 1;
     inner.run_seq += 1;
     inner.running += 1;
-    inner.running_refs.push(task.clone());
 
     Fire::Started {
         run_id: state.run_id,
@@ -778,30 +849,45 @@ fn fire_locked(inner: &mut Inner, task: &Arc<TaskConfig>) -> Fire {
     }
 }
 
-fn enqueue_locked(inner: &mut Inner, task: &Arc<TaskConfig>, log: &Log) {
+/// 所有到期任务一次性派发；启动线程在锁外创建，日志事件也带出去写。
+fn dispatch(inner: &mut Inner, events: &mut Vec<Event>) -> Vec<Plan> {
+    let mut plans: Vec<Plan> = Vec::new();
+
+    while !inner.stop && !inner.reloading {
+        let due = inner.queue.peek().map(|Reverse(s)| s.when);
+        let Some(when) = due else { break };
+        if when > Utc::now() {
+            break;
+        }
+
+        let Reverse(scheduled) = inner.queue.pop().unwrap();
+        let task = scheduled.task;
+
+        match fire_locked(inner, &task) {
+            Fire::Started { run_id, policy } => plans.push((task.clone(), run_id, policy)),
+            Fire::Overlap(policy) => events.push(Event::Overlap(task.name.clone(), policy)),
+        }
+
+        if task.enabled {
+            enqueue_locked(inner, &task, events);
+        }
+    }
+
+    plans
+}
+
+fn enqueue_locked(inner: &mut Inner, task: &Arc<TaskConfig>, events: &mut Vec<Event>) {
     let expression = match CronExpr::parse(&task.cron) {
         Ok(expression) => expression,
         Err(error) => {
-            log.event(
-                "enqueue-error",
-                &[
-                    ("task", Value::Str(&task.name)),
-                    ("message", Value::Str(&error)),
-                ],
-            );
+            events.push(Event::EnqueueError(task.name.clone(), error));
             return;
         }
     };
 
     let now = Utc::now();
     let Some(nominal) = expression.next_after(now) else {
-        log.event(
-            "schedule-none",
-            &[
-                ("task", Value::Str(&task.name)),
-                ("cron", Value::Str(&task.cron)),
-            ],
-        );
+        events.push(Event::ScheduleNone(task.name.clone(), task.cron.clone()));
         return;
     };
 
@@ -818,7 +904,7 @@ fn enqueue_locked(inner: &mut Inner, task: &Arc<TaskConfig>, log: &Log) {
 }
 
 /// 重载失败后，按仍生效的旧配置恢复等待期间被延后的补跑；返回待启动的任务。
-fn restore_deferred(inner: &mut Inner, log: &Log) -> Vec<(Arc<TaskConfig>, u64)> {
+fn restore_deferred(inner: &mut Inner, events: &mut Vec<Event>) -> Vec<(Arc<TaskConfig>, u64)> {
     let deferred: Vec<usize> = inner.deferred.drain().collect();
     let mut started = Vec::new();
 
@@ -828,15 +914,9 @@ fn restore_deferred(inner: &mut Inner, log: &Log) -> Vec<(Arc<TaskConfig>, u64)>
         };
 
         if let Fire::Started { run_id, policy } = fire_locked(inner, &task) {
-            log.event("rerun", &[("task", Value::Str(&task.name))]);
+            events.push(Event::Rerun(task.name.clone()));
             if let Some(policy) = policy {
-                log.event(
-                    "overlap",
-                    &[
-                        ("task", Value::Str(&task.name)),
-                        ("policy", Value::Str(policy)),
-                    ],
-                );
+                events.push(Event::Overlap(task.name.clone(), policy));
             }
             started.push((task, run_id));
         }
@@ -867,18 +947,49 @@ pub fn clamp_jitter(
     }
 }
 
-/// 在 0..=上限之间取一个随机抖动。只用于打散触发时刻，不要求密码学随机。
+/// 抖动随机源。只用于打散触发时刻，不要求密码学随机。
+static JITTER_STATE: AtomicU64 = AtomicU64::new(0);
+
+fn split_mix(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = value;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// xorshift64：不能用时钟低位取模，Windows 上 subsec_nanos 是 100ns 的倍数，
+/// 与常见的 jitter 值（9、19、59…）有公因数时会退化成少数几个固定取值。
+fn next_random() -> u64 {
+    let mut state = JITTER_STATE.load(AtomicOrdering::Relaxed);
+
+    if state == 0 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as u64)
+            .unwrap_or(0);
+        state = split_mix(nanos ^ u64::from(std::process::id()));
+        if state == 0 {
+            state = 0x2545_f491_4f6c_dd1d;
+        }
+    }
+
+    let mut next = state;
+    next ^= next << 13;
+    next ^= next >> 7;
+    next ^= next << 17;
+
+    JITTER_STATE.store(next, AtomicOrdering::Relaxed);
+    next
+}
+
+/// 在 0..=上限之间取一个随机抖动。
 pub fn pick_jitter(limit: i32) -> i32 {
     if limit <= 0 {
         return 0;
     }
 
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.subsec_nanos())
-        .unwrap_or(0);
-
-    (nanos % (limit as u32 + 1)) as i32
+    (next_random() % (u64::from(limit as u32) + 1)) as i32
 }
 
 /// 这次运行要不要弹通知。退出码先过 blocked（notify_if_not），再过 allowed（notify_if，
@@ -902,6 +1013,7 @@ mod tests {
     use super::*;
     use crate::config::TaskConfig;
     use chrono::TimeZone;
+    use std::collections::HashSet;
 
     fn utc(h: u32, m: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 5, h, m, 0).unwrap()
@@ -959,6 +1071,16 @@ mod tests {
     }
 
     #[test]
+    fn pick_jitter_spreads_over_the_whole_range() {
+        // 旧实现用 subsec_nanos 取模：jitter = 9 时 2000 次全是 0
+        let values: HashSet<i32> = (0..500).map(|_| pick_jitter(9)).collect();
+        assert!(values.len() > 1, "抖动退化了: {values:?}");
+
+        let values: HashSet<i32> = (0..500).map(|_| pick_jitter(59)).collect();
+        assert!(values.len() > 3, "抖动取值过少: {values:?}");
+    }
+
+    #[test]
     fn should_notify_defaults_to_non_zero_exit_codes() {
         let config = RunnerConfig::default();
         let task = task("a");
@@ -1009,9 +1131,10 @@ mod tests {
         let log = Arc::new(Log::new(std::env::temp_dir().join("cronlet-upcoming-test")));
         let scheduler = Scheduler::new(config, log, PathBuf::from("."));
         {
-            let mut inner = scheduler.inner.lock().unwrap();
+            let mut inner = scheduler.lock();
+            let mut events = Vec::new();
             for task in inner.tasks.clone() {
-                enqueue_locked(&mut inner, &task, &scheduler.log);
+                enqueue_locked(&mut inner, &task, &mut events);
             }
         }
 

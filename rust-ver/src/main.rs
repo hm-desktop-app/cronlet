@@ -37,7 +37,7 @@ fn user_interactive() -> bool {
     unsafe {
         let station = GetProcessWindowStation();
         if station.is_null() {
-            return false;
+            return true;
         }
 
         let mut flags: USEROBJECTFLAGS = std::mem::zeroed();
@@ -51,7 +51,8 @@ fn user_interactive() -> bool {
             &mut needed,
         );
 
-        ok != 0 && (flags.dwFlags & WSF_VISIBLE) != 0
+        // 取不到窗口站信息时按交互式处理：与 .NET 的 Environment.UserInteractive 一致
+        ok == 0 || (flags.dwFlags & WSF_VISIBLE) != 0
     }
 }
 

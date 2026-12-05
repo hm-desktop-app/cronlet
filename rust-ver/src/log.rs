@@ -7,6 +7,7 @@
 //! 单条输出超过 MAX_LINE_BYTES 会截断，避免一条巨行把窗口挤满、让轮转把历史清掉。
 
 use chrono::{Local, SecondsFormat};
+use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -124,9 +125,11 @@ impl Log {
 }
 
 /// 单条输出超过上限时截断。上限按 UTF-8 字节计，截断点落在完整字符边界上。
-pub fn truncate_line(line: &str) -> String {
+///
+/// 没超上限时返回借用，高输出任务不必为每条短行多一次分配。
+pub fn truncate_line(line: &str) -> Cow<'_, str> {
     if line.len() <= MAX_LINE_BYTES {
-        return line.to_string();
+        return Cow::Borrowed(line);
     }
 
     let mut cut = 0;
@@ -141,7 +144,7 @@ pub fn truncate_line(line: &str) -> String {
     let mut result = String::with_capacity(cut + TRUNCATED_SUFFIX.len());
     result.push_str(&line[..cut]);
     result.push_str(TRUNCATED_SUFFIX);
-    result
+    Cow::Owned(result)
 }
 
 /// 任务名已被校验限制为字母、数字、下划线和短横线，可以直接拼进文件名。
@@ -319,7 +322,7 @@ mod tests {
 
     #[test]
     fn short_line_is_not_touched() {
-        assert_eq!(truncate_line("hi"), "hi");
+        assert!(matches!(truncate_line("hi"), Cow::Borrowed("hi")));
     }
 
     #[test]
@@ -327,7 +330,7 @@ mod tests {
         let text = "a".repeat(MAX_LINE_BYTES + 100);
         let result = truncate_line(&text);
         assert_eq!(
-            result,
+            result.as_ref(),
             format!("{}{}", "a".repeat(MAX_LINE_BYTES), TRUNCATED_SUFFIX)
         );
     }
