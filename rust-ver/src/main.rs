@@ -1,3 +1,8 @@
+//! 托盘/headless 入口。
+
+// 托盘程序不能带控制台窗口；debug 构建保留它，方便看 panic 输出。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};

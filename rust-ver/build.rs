@@ -13,11 +13,46 @@ fn main() {
         return;
     }
 
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+
+    if let Some(manifest) = embed_manifest(&out_dir) {
+        println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
+            manifest.display()
+        );
+    }
+
     let Some(resource_file) = compile_resources() else {
         return;
     };
 
     println!("cargo:rustc-link-arg-bins={}", resource_file.display());
+}
+
+const MANIFEST: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="1.0.0.0" name="Cronlet" type="win32"/>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>
+"#;
+
+/// 进程级 DPI 感知必须来自 manifest：运行时再调 SetProcessDpiAwareness 太晚。
+fn embed_manifest(out_dir: &Path) -> Option<PathBuf> {
+    let manifest = out_dir.join("cronlet.manifest");
+    std::fs::write(&manifest, MANIFEST).ok()?;
+    Some(manifest)
 }
 
 fn compile_resources() -> Option<PathBuf> {
